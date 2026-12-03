@@ -66,14 +66,14 @@ Pulsar UV brings a streamlined, production-ready UV workflow directly into Blend
 
 ## Support & Feedback
 
-* **GitHub:** [://github.com](https://github.com)
-* Found a bug or have a feature request? Open an issue on the repository with your Blender version and steps to reproduce.
+* **GitHub:** [Pulsar_UV](https://github.com/PulsarTools/Pulsar_UV)
+* Found a bug or have a feature request? Open an [Issue](https://github.com/PulsarTools/Pulsar_UV/issues) on the repository with your Blender version and steps to reproduce.
 
 ---
 
 ## License & Credits
 
-* **Maintainer: Pulsar Tools
+* **Maintainer: [Pulsar Tools](https://github.com/PulsarTools/)
 * **Original Author:** Alexander Belyakov
 * **Previous Archive Maintainer:** Ethan Simon-Law (`oRazeD/UVToolkit`)
 * **License:** Pulsar UV is free software distributed under the **GNU General Public License v3.0 or later**. See the `LICENSE` file for full details.
