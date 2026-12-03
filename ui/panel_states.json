@@ -1,0 +1,13 @@
+{
+  "PULSARUV_PT_uv_audit": true,
+  "PULSARUV_PT_pack": true,
+  "PULSARUV_PT_transform": true,
+  "PULSARUV_PT_tools": true,
+  "PULSARUV_PT_tweak": true,
+  "PULSARUV_PT_stack": true,
+  "PULSARUV_PT_select": true,
+  "PULSARUV_PT_texel_density": true,
+  "PULSARUV_PT_uv_sets": true,
+  "PULSARUV_PT_checker_map": true,
+  "PULSARUV_PT_help_settings": true
+}
