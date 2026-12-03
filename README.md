@@ -56,7 +56,7 @@ Pulsar UV brings a streamlined, production-ready UV workflow directly into Blend
 
 ## Installation
 
-1. Download the latest `pulsar_uv-0.9.0.zip` release from the [Releases](https://github.com) page.
+1. Download the latest `pulsar_uv-0.9.0.zip` release from the [Releases]((https://github.com/PulsarTools/Pulsar_UV)/Releases) page.
 2. Open Blender and go to **Edit -> Preferences -> Get Extensions** (or **Add-ons**).
 3. Click the drop-down arrow in the top-right corner and choose **Install from Disk...**.
 4. Select `pulsar_uv-0.9.0.zip` and enable **Pulsar UV**.
@@ -73,7 +73,7 @@ Pulsar UV brings a streamlined, production-ready UV workflow directly into Blend
 
 ## License & Credits
 
-* **Maintainer: Pulsar Tools
+* **Maintainer:** Pulsar Tools
 * **Original Author:** Alexander Belyakov
 * **Previous Archive Maintainer:** Ethan Simon-Law (`oRazeD/UVToolkit`)
 * **License:** Pulsar UV is free software distributed under the **GNU General Public License v3.0 or later**. See the `LICENSE` file for full details.
