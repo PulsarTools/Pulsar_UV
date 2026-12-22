@@ -2,40 +2,51 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+- **Tooltips, operators feedback, error messages** need some polishing.
+- **Checker maps**: Limited checker maps options, need to include support for multiple user maps + saving custom checker map list via preferences.
+- **PIE menus:** operators need a proper consolidation pass.
+- **Backend:** More cleanup needed on old and unused operators (we're 75% of the way there...)
+
 ---
 
-## [2.2.0-blender5] - 2026-11-20
+## [v1.0.0](https://github.com/PulsarTools/Pulsar_UV/releases/tag/v1.0.0) - 2026-12-21
 
 ### Added
-* **Texel Density Panel:** Added Get TD, Set TD, Adjust TD to Unselected, and a real-time 3D Viewport heatmap (`Show TD in Viewport`) based on an independent `Reference TD` value.
-* **Multi-Object TD Groups & Presets:** Added color-coded density groups across multiple objects in Edit Mode, viewport group color visualization (`Show Groups`), and persistent JSON presets (`td_presets.json`) with a default `Hero prop` preset.
-* **Dedicated Pack Tab:** Moved UDIM packing to its own panel with `Custom Padding` options to set independent pixel margins for islands and UV borders.
+- **Deterministic FFT UV Packer:** Completely revamped original packing engine with a High-Speed NumPy FFT Engine using custom 2D rasterization & FFT cross-correlation packing for fast, deterministic, and crash-free packing.
+- **Per-Object & Multi-Object UV Clusters:** Allows to lock islands together during packing by using the setting under `Packing Options`.
+- **UDIMs manager:** Exhaustive UDIM manager tool for textures using the UDIMs pipeline, full integration with the new packing engine which allows to pack all udims at once.
+- **Enhanced Unwrap operators: Smart UV + and Unfold** - Improved operators over the Blender native `Smart UV project` and `Unwrap`.
+- **New Tweak Operators:** UV Cutter / UV Stitcher. Combined with a transform lock and unfold, these operators allow for very quick, intuitive and live UV tweaks.
 
-### Fixed (Blender 5.0 / 5.2+ Compatibility)
-* Migrated UV island and selection detection to native `bmesh` topological checks (`uv_select_vert`, `uv_select_edge`, `uv_select_flush_mode()`).
-* **Straighten & Gridify:** Fixed UV explosion issues in `Straighten Island` and isolated `Straighten UVs` / `Gridify` to the active island selection.
-* **Orient:** Fixed `Orient Islands` and `Orient to Edge` so rotations apply only to selected islands.
-* **Stack & Unstack:** Fixed `Stack Islands`, `Stack Similar Islands`, `Unstack Islands`, and `Unstack Overlapped UVs` to properly separate identical stacked islands without affecting unselected ones.
-* **Align & Match:** Fixed vertex unwelding during `Align UV` in vertex mode and restored reference island matching in `Match Islands`.
-* **Selection Tools:** Fixed `Select Similar Islands`, `Select Island Border` (added `FACE` mode support), and `Select Flipped Islands`.
+### Changed
+- **Refactored operators to work within Blender 5.0+:** Some operators were still using outdated logic, now they are 100% Blender 5.0+ compatible.
+- **General UI cleanup and polish pass:** Extensive UI revamp, harmonized visual style, new toggle buttons and better, more intuitive operators grouping.
+- **Revamped Operators behaviour, UX improvements:** Removed unnecessary complexity with certain operators, merged similar operators by exposing settings using `F9` checkboxes.
+- **Added object/edit mode compatibility on most operators:** For a quick, easy and user-friendly user experience.
+- **Backend:** Operators cleanup, migration to specific `.py` files for a neater repository structure. 
+- **Preferences:** Revamped the addon preference interface, with more user settings, keymaps options and new PIE menus structure.
+
+### Removed
+- **Operators:** Removed Legacy, deprecated and/or unused operators that were still lingering after previous release.
 
 ---
 
-## UV Toolkit 2.1.5 — What Was Fixed
+## [v0.9.0](https://github.com/PulsarTools/Pulsar_UV/releases/tag/v0.9.0-beta) - 2026-12-03
 
-In Blender 5.0+, legacy UV loop selection properties (`loop[uv].select`, `select_edge`) were replaced by independent vertex, edge, and face selection states. This broke island detection and caused several operators to either fail or affect unselected islands.
+### Added
+- **Texel Density Panel:** Extensive Texel Density (TD) tools and settings. 
+- **Multi-Object TD Groups & Presets:** Added color-coded density groups across multiple objects in Edit Mode, viewport group color visualization (`Show Groups`), and persistent JSON presets (`td_presets.json`) with a default `Hero prop` preset.
+- **Dedicated Pack Tab:** Moved UDIM packing to its own panel with `Custom Padding` options to set independent pixel margins for islands and UV borders.
+- **UV sets:** Added UV set manager + batch rename UV sets operator that works on single or multiple objects.
+- **Smart Sharp:** New operator that allows to smooth seams where the angle is typically very high to ultimately prevent baking errors (seams in baked maps).(Back in the day, this "seam smoothing" was done by hand after having marked seams as sharp. Default value : 120 degrees, user can set any desired value.
 
-### Updated Operators
-* **Straighten Island (`straighten_island.py`):** Rewritten with standalone `bmesh` UV island and chain detection. Eliminates reliance on external seam/distribute operators and fixes UV explosion issues.
-* **Straighten UVs & Gridify (`straighten.py`):** Isolated UV island detection per active selection mode (`VERTEX`, `EDGE`, `FACE`, `ISLAND`) so operations only affect the selected island.
-* **Orient Islands & Orient to Edge (`orient_islands.py`, `orient_to_edge.py`):** Fixed island filtering so rotations only apply to the selected island.
-* **Stack Islands & Stack Similar Islands (`stack_islands.py`, `stack_similar_islands.py`):** Replaced cursor-snapping dependencies with direct `bmesh` bounding-box calculations scoped strictly to selected islands.
-* **Unstack Islands & Unstack Overlapped UVs (`unstack_islands.py`, `unstack_overlapped_uvs.py`):** Added vertex-to-vertex UV topological checks to properly separate identical stacked islands without affecting unselected ones.
-* **Match Islands (`match_islands.py`):** Updated reference island detection and vertex matching to work reliably on stacked islands.
-* **Select Similar Islands (`select_similar_islands.py`):** Replaced legacy island parameter checks with topological signature and bounding-box dimension matching.
-* **Select Island Border (`select_island_border.py`):** Added support for `FACE` selection mode (automatically switching to `EDGE` mode to display the selected border).
-* **Select Flipped Islands (`select_flipped_islands.py`):** Updated `bmesh` selection flushing and added an info notification when no flipped islands are found.
-* **Distribute & UV Utils (`distribute.py`, `uv_utils.py`):** Added `uv_select_flush_mode()` synchronization for Blender 5.0+ compatibility.
+### Fixed 
+- **Blender 5.0+ Compatibility:** Refactored operators to work crash-free with Blender 5.0+
+- **Panels:** Revamped the entire UI, deleted and renamed existing panels for new and upcoming UV tooling.
+
+### Removed
+- **Unused panels, operators**
 
 ---
 
