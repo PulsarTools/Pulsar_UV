@@ -1,13 +1,20 @@
 {
   "PULSARUV_PT_uv_audit": true,
   "PULSARUV_PT_pack": true,
-  "PULSARUV_PT_transform": true,
+  "PULSARUV_PT_transform": false,
   "PULSARUV_PT_tools": true,
-  "PULSARUV_PT_tweak": true,
+  "PULSARUV_PT_tweak": false,
   "PULSARUV_PT_stack": true,
   "PULSARUV_PT_select": true,
   "PULSARUV_PT_texel_density": true,
   "PULSARUV_PT_uv_sets": true,
   "PULSARUV_PT_checker_map": true,
-  "PULSARUV_PT_help_settings": true
+  "PULSARUV_PT_help_settings": true,
+  "PULSARUV_PT_texel_density_texture_settings": true,
+  "PULSARUV_PT_texel_density_td_groups": true,
+  "PULSARUV_PT_angle_helper": false,
+  "PULSARUV_PT_pack_locks": false,
+  "PULSARUV_PT_pack_custom_padding": false,
+  "PULSARUV_PT_uv_clusters": true,
+  "PULSARUV_PT_dummy": true
 }

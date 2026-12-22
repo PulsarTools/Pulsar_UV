@@ -9,6 +9,7 @@ from ..utils.uv_utils import (
     calc_slope,
     min_angle_to_axis,
     universal_rotation_matrix,
+    fit_island_faces_to_01,
 )
 
 TOP = 0
@@ -30,6 +31,11 @@ class Straighten(Operator):
     gridify: BoolProperty(
         name="Gridify",
         default=False
+    )
+    fit_to_01: BoolProperty(
+        name="Fit to 0-1",
+        description="Place the island inside the 0-1 UV space (scales down only if larger than 0-1)",
+        default=True,
     )
 
     @classmethod
@@ -425,6 +431,9 @@ class Straighten(Operator):
 
                 for l, co in uv_coords.items():
                     l[uv].uv = co
+
+                if self.fit_to_01:
+                    fit_island_faces_to_01(island, uv)
 
     def execute(self, context):
         if context.scene.tool_settings.use_uv_select_sync:

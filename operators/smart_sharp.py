@@ -20,7 +20,7 @@ class SmartSharp(Operator):
         subtype='ANGLE',
         precision=0,
         update=lambda self, context: setattr(context.scene.pulsar_uv, "smart_sharp_angle", self.angle_threshold)
-        if hasattr(context.scene, "atom_uv") else None,
+        if hasattr(context.scene, "pulsar_uv") else None,
     )
 
     @classmethod
@@ -73,11 +73,13 @@ class SmartSharp(Operator):
                 # Bordure ouverte (1 seule face) -> sharp sauf si seuil = 0°
                 if len(e.link_faces) == 1:
                     if threshold_rad <= 1e-5:
-                        e.smooth = True
-                        sharp_smoothed += 1
+                        if not e.smooth:
+                            e.smooth = True
+                            sharp_smoothed += 1
                     else:
-                        e.smooth = False
-                        sharp_marked += 1
+                        if e.smooth:
+                            e.smooth = False
+                            sharp_marked += 1
                     continue
 
                 if len(e.link_faces) == 2:
@@ -85,18 +87,19 @@ class SmartSharp(Operator):
                     n2 = (normal_mat @ e.link_faces[1].normal).normalized()
                     real_angle = math.pi - n1.angle(n2, 0.0)
 
-                    if threshold_rad <= 1e-5:
-                        e.smooth = True
-                        sharp_smoothed += 1
-                    elif threshold_rad >= math.pi - 1e-5:
-                        e.smooth = False
-                        sharp_marked += 1
-                    elif real_angle <= threshold_rad + math.radians(0.01):
-                        e.smooth = False
-                        sharp_marked += 1
+                    make_sharp = (
+                        threshold_rad >= math.pi - 1e-5
+                        or (threshold_rad > 1e-5 and real_angle <= threshold_rad + math.radians(0.01))
+                    )
+
+                    if make_sharp:
+                        if e.smooth:
+                            e.smooth = False
+                            sharp_marked += 1
                     else:
-                        e.smooth = True
-                        sharp_smoothed += 1
+                        if not e.smooth:
+                            e.smooth = True
+                            sharp_smoothed += 1
 
             if initial_mode == 'EDIT_MESH':
                 bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
@@ -111,42 +114,6 @@ class SmartSharp(Operator):
                 bm.free()
                 me.update()
 
-        self.report({'INFO'}, f"Smart Sharp: {sharp_marked} sharp, {sharp_smoothed} smoothed")
+        self.report({'INFO'}, f"Smart Sharp: {sharp_smoothed} seams smoothed.") #{sharp_marked} sharp,
         return {'FINISHED'}
 
-class GetEdgeAngle(Operator):
-    bl_idname = "uv.pulsar_get_edge_angle"
-    bl_label = "Get Angle"
-    bl_description = "Measure the dihedral angle (in degrees) of selected edges in Edit Mode"
-    bl_options = {'REGISTER'}
-
-    @classmethod
-    def poll(cls, context):
-        return context.mode == 'EDIT_MESH'
-
-    def execute(self, context):
-        angles = []
-        for ob in context.objects_in_mode_unique_data:
-            if ob.type != 'MESH':
-                continue
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-            normal_mat = ob.matrix_world.inverted_safe().transposed().to_3x3()
-
-            for e in bm.edges:
-                if e.select and len(e.link_faces) == 2:
-                    n1 = (normal_mat @ e.link_faces[0].normal).normalized()
-                    n2 = (normal_mat @ e.link_faces[1].normal).normalized()
-                    real_angle_deg = math.degrees(math.pi - n1.angle(n2, 0.0))
-                    angles.append(real_angle_deg)
-
-        if not angles:
-            self.report({'WARNING'}, "Select at least one edge shared by two faces")
-            return {'CANCELLED'}
-
-        avg_angle = sum(angles) / len(angles)
-        if hasattr(context.scene, "atom_uv"):
-            context.scene.pulsar_uv.smart_sharp_measured_angle = math.radians(round(avg_angle))
-
-        self.report({'INFO'}, f"Measured angle: {round(avg_angle)}°")
-        return {'FINISHED'}

@@ -5,6 +5,7 @@ import bmesh
 from bpy.types import Operator
 from bpy.props import StringProperty
 
+
 _STATS_DATA = {
     "total_islands": 0,
     "flipped_stacked_count": 0,
@@ -242,7 +243,7 @@ class PULSARUV_OT_uv_stats_report(Operator):
 
     def invoke(self, context, event):
         scene = context.scene
-        props = getattr(scene, "atom_uv", None)
+        props = getattr(scene, "pulsar_uv", None)
 
         # Récupération de la résolution de texture et du Target TD depuis UV Toolkit
         tex_res = 1024
@@ -413,11 +414,6 @@ class PULSARUV_OT_uv_stats_report(Operator):
         return {'FINISHED'}
 
 
-# Stockage temporaire des index de faces fautives par objet et par catégorie
-# { ob_name: { "flipped": set(), "zero_area": set(), "udim_cross": set(), "sharp_no_seam": set(), "overlap": set() } }
-_INTEGRITY_ISSUES = {}
-
-
 def _segments_intersect(a1, a2, b1, b2):
     def ccw(p1, p2, p3):
         return (p3.y - p1.y) * (p2.x - p1.x) - (p2.y - p1.y) * (p3.x - p1.x)
@@ -466,38 +462,6 @@ def _tris_overlap(ta, tb):
             if _segments_intersect(ea0, ea1, eb0, eb1):
                 return True
     return False
-
-
-def _apply_selection_from_issues(context):
-    """Sélectionne uniquement les faces encore présentes dans _INTEGRITY_ISSUES."""
-    use_sync = context.scene.tool_settings.use_uv_select_sync
-
-    for ob in context.objects_in_mode_unique_data:
-        if ob.type != 'MESH':
-            continue
-        me = ob.data
-        bm = bmesh.from_edit_mesh(me)
-        issues = _INTEGRITY_ISSUES.get(ob.name, {})
-        faulty_indices = set()
-        for idx_set in issues.values():
-            faulty_indices.update(idx_set)
-
-        for f in bm.faces:
-            is_faulty = f.index in faulty_indices
-            if use_sync:
-                f.select = is_faulty
-            else:
-                f.select = True
-                f.uv_select_set(is_faulty)
-                for l in f.loops:
-                    l.uv_select_edge_set(is_faulty)
-                    l.uv_select_vert_set(is_faulty)
-
-        if use_sync:
-            bm.select_flush_mode()
-        else:
-            bm.uv_select_flush_mode()
-        bmesh.update_edit_mesh(me)
 
 
 def _apply_selection_from_issues(context):
@@ -551,7 +515,12 @@ class CheckUvIntegrity(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode in {'EDIT_MESH', 'OBJECT'}
+        if context.mode == 'EDIT_MESH':
+            return any(ob.type == 'MESH' for ob in context.objects_in_mode_unique_data)
+        return (
+            context.mode == 'OBJECT'
+            and any(ob.type == 'MESH' for ob in context.selected_objects)
+        )
 
     def invoke(self, context, event):
         global _INTEGRITY_ISSUES, _INTEGRITY_ACTIVE
@@ -773,19 +742,6 @@ class ToggleIntegrityCategory(Operator):
             self.report({'INFO'}, f"{state_str} category: {self.category}")
         return {'FINISHED'}
         
-
-_MARGINS_DATA = {
-    "tex_res": 2048,
-    "island_count": 0,
-    "avg_island_px": 0.0,
-    "min_island_px": 0.0,
-    "avg_island_uv": 0.0,
-    "avg_border_px": 0.0,
-    "min_border_px": 0.0,
-    "avg_border_uv": 0.0,
-}
-
-
 def _seg_to_seg_dist_sq(a1, a2, b1, b2):
     """Distance au carré minimale entre deux segments 2D [a1, a2] et [b1, b2]."""
     ux, uy = a2.x - a1.x, a2.y - a1.y
@@ -882,7 +838,7 @@ class CheckUvMargins(Operator):
         return context.mode == 'OBJECT' and any(ob.type == 'MESH' for ob in context.selected_objects)
 
     def invoke(self, context, event):
-        props = getattr(context.scene, "atom_uv", None)
+        props = getattr(context.scene, "pulsar_uv", None)
         if props and hasattr(props, "td_texture_size"):
             td_size_str = str(props.td_texture_size)
             if td_size_str in {'256', '512', '1024', '2048', '4096', '8192'}:
@@ -1134,155 +1090,3 @@ class CheckUvMargins(Operator):
             warn_b.alert = True
             warn_b.label(text="Border margin lower than optimal for this size.", icon='ERROR')
             warn_b.label(text="Consider increasing border margin in packing operator.")
-
-
-_ILLEGAL_SHARP_DETECTED = False
-
-
-class IllegalSharpEdgeFinder(Operator):
-    bl_idname = "uv.pulsar_illegal_sharp_edge_finder"
-    bl_label = "Illegal Sharp Edge Finder"
-    bl_description = "Detects and selects sharp edges that are not marked as UV seams"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        if context.mode == 'EDIT_MESH':
-            return any(ob.type == 'MESH' for ob in context.objects_in_mode_unique_data)
-        return context.mode == 'OBJECT' and any(ob.type == 'MESH' for ob in context.selected_objects)
-
-    def execute(self, context):
-        global _ILLEGAL_SHARP_DETECTED
-        initial_mode = context.mode
-
-        if initial_mode == 'OBJECT':
-            bpy.ops.object.mode_set(mode='EDIT')
-
-        context.tool_settings.mesh_select_mode = (False, True, False)
-
-        illegal_count = 0
-
-        for ob in context.objects_in_mode_unique_data:
-            if ob.type != 'MESH':
-                continue
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-
-            for v in bm.verts:
-                v.select = False
-            for e in bm.edges:
-                e.select = False
-            for f in bm.faces:
-                f.select = False
-
-            for e in bm.edges:
-                if not e.smooth and not e.seam and len(e.link_faces) >= 2:
-                    e.select = True
-                    illegal_count += 1
-
-            bm.select_flush(False)
-            bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-        for area in context.screen.areas:
-            if area.type == 'VIEW_3D':
-                for space in area.spaces:
-                    if space.type == 'VIEW_3D':
-                        space.overlay.show_edge_sharp = True
-                        space.overlay.show_edge_seams = True
-
-        if illegal_count > 0:
-            _ILLEGAL_SHARP_DETECTED = True
-            self.report({'WARNING'}, f"Found {illegal_count} illegal sharp edge(s) without UV seam!")
-        else:
-            _ILLEGAL_SHARP_DETECTED = False
-            if initial_mode == 'OBJECT':
-                bpy.ops.object.mode_set(mode='OBJECT')
-            self.report({'INFO'}, "No illegal sharp edges found (all sharp edges have UV seams).")
-
-        return {'FINISHED'}
-
-
-class ClearSharpEdges(Operator):
-    bl_idname = "uv.pulsar_clear_sharp_edges"
-    bl_label = "Clear Sharp"
-    bl_description = "Clear sharp edges on detected illegal edges (requires running Illegal Sharp Edge Finder first)"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return (
-            _ILLEGAL_SHARP_DETECTED
-            and context.mode == 'EDIT_MESH'
-            and any(ob.type == 'MESH' for ob in context.objects_in_mode_unique_data)
-        )
-
-    def execute(self, context):
-        global _ILLEGAL_SHARP_DETECTED
-        cleared_count = 0
-        has_selection = False
-
-        for ob in context.objects_in_mode_unique_data:
-            if ob.type != 'MESH':
-                continue
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-            selected_edges = [e for e in bm.edges if e.select]
-
-            if selected_edges:
-                has_selection = True
-                for e in selected_edges:
-                    if not e.smooth and not e.seam:
-                        e.smooth = True
-                        cleared_count += 1
-                bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-        if not has_selection:
-            self.report({'WARNING'}, "No edges selected to clear sharp")
-            return {'CANCELLED'}
-
-        _ILLEGAL_SHARP_DETECTED = False
-        self.report({'INFO'}, f"Cleared {cleared_count} illegal sharp edge(s)")
-        return {'FINISHED'}
-
-
-class LegalizeSharpEdges(Operator):
-    bl_idname = "uv.pulsar_legalize_sharp_edges"
-    bl_label = "Legalize sharp edge"
-    bl_description = "Mark UV seams on detected illegal sharp edges (requires running Illegal Sharp Edge Finder first)"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return (
-            _ILLEGAL_SHARP_DETECTED
-            and context.mode == 'EDIT_MESH'
-            and any(ob.type == 'MESH' for ob in context.objects_in_mode_unique_data)
-        )
-
-    def execute(self, context):
-        global _ILLEGAL_SHARP_DETECTED
-        marked_count = 0
-        has_selection = False
-
-        for ob in context.objects_in_mode_unique_data:
-            if ob.type != 'MESH':
-                continue
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-            selected_edges = [e for e in bm.edges if e.select]
-
-            if selected_edges:
-                has_selection = True
-                for e in selected_edges:
-                    if not e.smooth and not e.seam:
-                        e.seam = True
-                        marked_count += 1
-                bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-        if not has_selection:
-            self.report({'WARNING'}, "No edges selected to mark seams")
-            return {'CANCELLED'}
-
-        _ILLEGAL_SHARP_DETECTED = False
-        self.report({'INFO'}, f"Marked UV seams on {marked_count} sharp edge(s)")
-        return {'FINISHED'}

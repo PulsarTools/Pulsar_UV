@@ -6,7 +6,7 @@ from ..utils.ui_utils import get_operator_name, get_icons_set
 
 class Pie3dView(Menu):
     bl_idname = "PULSARUV_MT_pie_3dview"
-    bl_label = "Pulsar UV"
+    bl_label = "PIE menu - 3D View"
 
     def pie_item(self, context, pie_property, custom_op, custom_op_name):
         icons_coll = get_icons_set(context, pie_menu=True)
@@ -28,12 +28,37 @@ class Pie3dView(Menu):
             pie.operator("uv.pulsar_execute_custom_op", text=op_name).exec_op = custom_op
         elif pie_property == "DISABLE":
             pie.separator()
+        elif pie_property == "pulsar.uv_cutter":
+            pie.operator("pulsar.uv_cutter", text="UV Cutter", icon='MOD_EDGESPLIT')
+        elif pie_property == "pulsar.uv_stitcher":
+            pie.operator("pulsar.uv_stitcher", text="UV Stitcher", icon='AUTOMERGE_ON')        
+        elif pie_property == "uv.pulsar_smart_uv_plus":
+            pie.operator("uv.pulsar_smart_uv_plus", text="Smart UV+", icon='MOD_UVPROJECT')
+
+        elif pie_property == "uv.pulsar_check_uv_integrity":
+            pie.operator("uv.pulsar_check_uv_integrity", text="Check UV Integrity", icon='EDGESEL')
+
         else:
             if pie_property == "uv.unwrap":
                 icon_name = "unwrap"
+            elif pie_property.startswith("uv.pulsar_"):
+                icon_name = pie_property[10:]
+            elif pie_property.startswith("pulsar."):
+                icon_name = pie_property[7:]
             else:
                 icon_name = pie_property[11:]
-            pie.operator(pie_property, icon_value=icons_coll[icon_name].icon_id)
+
+            icon_aliases = {
+                "align_uv": "align_uv_min_y",
+                "seams_sharp_from_uv_islands": "sharp_edges_from_uv_islands",
+            }
+            icon_name = icon_aliases.get(icon_name, icon_name)
+
+            if icon_name in icons_coll:
+                pie.operator(pie_property, icon_value=icons_coll[icon_name].icon_id)
+            else:
+                pie.operator(pie_property)
+
 
     def uv_menu(self, context, pie):
         tool_settings = context.tool_settings
@@ -49,11 +74,14 @@ class Pie3dView(Menu):
         box.operator("uv.cylinder_project")
         box.operator("uv.sphere_project")
         box.operator("uv.project_from_view")
-        box.operator("uv.project_from_view", text="Project from View (Bounds)")
+        box.operator("uv.project_from_view", text="Project from View (Bounds)").camera_bounds = True
         box.operator("uv.reset")
 
     def draw(self, context):
         addon_prefs = get_addon_preferences()
+        if not addon_prefs:
+            return
+        
         self.pie_item(context,
                       addon_prefs.pie_3dview_left,
                       addon_prefs.pie_3dview_custom_op_left,

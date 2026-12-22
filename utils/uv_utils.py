@@ -7,7 +7,6 @@ from collections import deque, defaultdict
 import bpy
 import bmesh
 
-
 AXIS_U = 0
 AXIS_V = 1
 NEGATIVE = 0
@@ -455,3 +454,133 @@ def collect_island_params(uv, faces):
             for l in f.loops:
                 number_loops += 1
     return number_faces, vert_on_seams, number_loops
+
+_IS_OPERATOR_ADJUSTING = False
+
+def set_operator_adjusting(state: bool):
+    global _IS_OPERATOR_ADJUSTING
+    _IS_OPERATOR_ADJUSTING = state
+
+def is_operator_adjusting() -> bool:
+    return _IS_OPERATOR_ADJUSTING
+
+def refresh_all_active_uv_overlays(context):
+    """Force la mise à jour immédiate des overlays GPU actifs dans le Viewport 3D."""
+    scene = getattr(context, "scene", None)
+    props = getattr(scene, "pulsar_uv", None)
+    if not props:
+        return
+
+    updated = False
+
+    if getattr(props, "show_stacked_flipped_live", False):
+        from ..operators.show_stacked_flipped import _rebuild_sf_gpu_batch
+        _rebuild_sf_gpu_batch(context)
+        updated = True
+
+    if getattr(props, "td_show_live", False):
+        from ..operators.texel_density import _rebuild_td_gpu_batch
+        _rebuild_td_gpu_batch(context)
+        updated = True
+
+    if getattr(props, "td_show_groups_live", False):
+        from ..operators.texel_density import _rebuild_td_groups_gpu_batch
+        _rebuild_td_groups_gpu_batch(context)
+        updated = True
+
+    if updated and getattr(context, "screen", None):
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+_STACK_UV_BACKUP = {}
+
+def backup_island_uvs(ob_name, bm, uv, island, overwrite=False):
+    """Sauvegarde les coordonnées UV originales d'un îlot avant empilement."""
+    ob_cache = _STACK_UV_BACKUP.setdefault(ob_name, {})
+    for f in island:
+        for l in f.loops:
+            key = (f.index, l.vert.index)
+            if overwrite or key not in ob_cache:
+                ob_cache[key] = (l[uv].uv.x, l[uv].uv.y)
+
+def get_island_backup_uvs(ob_name, island):
+    """Retourne le dictionnaire {(face_idx, vert_idx): (u, v)} si sauvegardé, sinon None."""
+    ob_cache = _STACK_UV_BACKUP.get(ob_name)
+    if not ob_cache:
+        return None
+    result = {}
+    for f in island:
+        for l in f.loops:
+            key = (f.index, l.vert.index)
+            if key not in ob_cache:
+                return None
+            result[key] = ob_cache[key]
+    return result
+
+def clear_island_backup_uvs(ob_name, island):
+    """Nettoie la sauvegarde d'un îlot une fois restauré."""
+    ob_cache = _STACK_UV_BACKUP.get(ob_name)
+    if not ob_cache:
+        return
+    for f in island:
+        for l in f.loops:
+            ob_cache.pop((f.index, l.vert.index), None)
+
+def fit_island_faces_to_01(island_faces, uv, margin=0.0):
+    """
+    Replace un îlot UV dans l'espace [0, 1] tout en préservant ses proportions.
+    - Si l'îlot est plus grand que 1.0 (en largeur ou hauteur), il est réduit pour tenir dans.
+    - S'il est plus petit que 1.0 mais sort de la tuile [0, 1] (ex: U < 0 ou U > 1), il est simplement ramené à l'intérieur sans changer son échelle.
+    """
+    if not island_faces:
+        return
+
+    min_u, min_v = float('inf'), float('inf')
+    max_u, max_v = float('-inf'), float('-inf')
+
+    loops = []
+    for f in island_faces:
+        for l in f.loops:
+            co = l[uv].uv
+            loops.append(l)
+            if co.x < min_u: min_u = co.x
+            if co.y < min_v: min_v = co.y
+            if co.x > max_u: max_u = co.x
+            if co.y > max_v: max_v = co.y
+
+    if not loops or min_u == float('inf'):
+        return
+
+    width = max_u - min_u
+    height = max_v - min_v
+    target_span = max(0.001, 1.0 - 2.0 * margin)
+    max_dim = max(width, height)
+
+    # 1. Réduit l'échelle UNIQUEMENT si l'îlot dépasse la taille de la tuile 0-1
+    if max_dim > target_span:
+        scale = target_span / max_dim
+        for l in loops:
+            co = l[uv].uv
+            co.x = (co.x - min_u) * scale + margin
+            co.y = (co.y - min_v) * scale + margin
+    else:
+        # 2. Sinon, garde l'échelle 1:1 et ramène l'îlot dans [margin, 1 - margin] uniquement s'il déborde
+        shift_u = 0.0
+        shift_v = 0.0
+
+        if min_u < margin:
+            shift_u = margin - min_u
+        elif max_u > 1.0 - margin:
+            shift_u = (1.0 - margin) - max_u
+
+        if min_v < margin:
+            shift_v = margin - min_v
+        elif max_v > 1.0 - margin:
+            shift_v = (1.0 - margin) - max_v
+
+        if shift_u != 0.0 or shift_v != 0.0:
+            for l in loops:
+                co = l[uv].uv
+                co.x += shift_u
+                co.y += shift_v

@@ -49,7 +49,7 @@ Pulsar UV brings a streamlined, production-ready UV workflow directly into Blend
 
 ## Requirements
 
-* **Blender:** `5.0.0` or newer (tested on Blender `5.0` – `5.2`)
+* **Blender:** `5.0.0` or newer (tested on Blender `5.2`)
 * **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`)
 
 ---
@@ -58,17 +58,17 @@ Pulsar UV brings a streamlined, production-ready UV workflow directly into Blend
 
 ### Quick Installation
 
-1. Download the latest `pulsar_uv-0.9.0.zip` release from the [Releases](https://github.com) page.
-2. Drag-and-drop `pulsar_uv-0.9.0.zip` in your Blender window. 
+1. Download the latest `pulsar_uv-1.0.0.zip` release from the [Releases](https://github.com) page.
+2. Drag-and-drop `pulsar_uv-1.0.0.zip` in your Blender window. 
 
 ---
 
 ### Legacy Installation
 
-1. Download the latest `pulsar_uv-0.9.0.zip` release from the [Releases](https://github.com) page.
+1. Download the latest `pulsar_uv-1.0.0.zip` release from the [Releases](https://github.com) page.
 2. Open Blender and go to **Edit -> Preferences -> Get Extensions** (or **Add-ons**).
 3. Click the drop-down arrow in the top-right corner and choose **Install from Disk...**.
-4. Select `pulsar_uv-0.9.0.zip` and enable **Pulsar UV**.
+4. Select `pulsar_uv-1.0.0.zip` and enable **Pulsar UV**.
 5. Open the **UV Editor**, press **`N`** to open the sidebar, and select the **Pulsar UV** tab.
 
 ---
@@ -76,7 +76,7 @@ Pulsar UV brings a streamlined, production-ready UV workflow directly into Blend
 ## Support & Feedback
 
 * **GitHub:** [Pulsar_UV](https://github.com/PulsarTools/Pulsar_UV)
-* Found a bug or have a feature request? Open an [Issue](https://github.com/PulsarTools/Pulsar_UV/issues) on the repository with your Blender version and steps to reproduce.
+* Found a bug or have a feature request? Open an [Issue](https://github.com/PulsarTools/Pulsar_UV/issues/new/choose) on the repository with your Blender version and steps to reproduce.
 
 ---
 

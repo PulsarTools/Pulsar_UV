@@ -4,7 +4,11 @@ import bmesh
 from bpy.types import Operator
 from bpy.props import BoolProperty, FloatProperty
 from mathutils import Vector
-
+from ..utils.uv_utils import(
+    refresh_all_active_uv_overlays,
+    backup_island_uvs,
+    set_operator_adjusting
+)
 
 class StackSimilarIslands(Operator):
     bl_idname = "uv.pulsar_stack_similar_islands"
@@ -16,6 +20,15 @@ class StackSimilarIslands(Operator):
         name="Match Scale",
         description="Scale similar islands to match the reference island size",
         default=True,
+    )
+
+    scale_tolerance: FloatProperty(
+        name="Max Scale Difference",
+        description="Maximum allowed size difference between islands to be considered similar (0 = exact same size, 1 = any size)",
+        default=0.25,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
     )
 
     allow_flip: BoolProperty(
@@ -118,6 +131,7 @@ class StackSimilarIslands(Operator):
         weighted_angle_err = 0.0
         total_edge_len = 0.0
 
+        
         for f in island:
             loops = f.loops
             n = len(loops)
@@ -179,6 +193,16 @@ class StackSimilarIslands(Operator):
     def are_islands_similar(self, info_a, info_b):
         if info_a["topo_sig"] != info_b["topo_sig"]:
             return False
+
+        # Vérification de la différence d'échelle relative (ex: petit cercle vs grand cercle)
+        size_a = info_a["max_dist"]
+        size_b = info_b["max_dist"]
+        max_size = max(size_a, size_b)
+        if max_size > 1e-7:
+            size_diff_ratio = abs(size_a - size_b) / max_size
+            if size_diff_ratio > self.scale_tolerance:
+                return False
+        
         for da, db in zip(info_a["norm_dists"], info_b["norm_dists"]):
             if abs(da - db) > self.tolerance:
                 return False
@@ -210,7 +234,8 @@ class StackSimilarIslands(Operator):
         best_angle = 0.0
         best_flip = False
 
-        flip_modes = [False, True] if self.allow_flip else [False]
+        needs_flip = (ref_info["is_flipped"] != target_info["is_flipped"])
+        flip_modes = [needs_flip] if self.allow_flip else [False]
         norm_scale = ref_info["max_dist"] if ref_info["max_dist"] > 1e-7 else 1.0
 
         for flip_x in flip_modes:
@@ -257,6 +282,12 @@ class StackSimilarIslands(Operator):
 
         return best_angle, best_flip, scale
 
+    _is_fresh_invoke = False
+
+    def invoke(self, context, event):
+        self._is_fresh_invoke = True
+        return self.execute(context)
+
     def execute(self, context):
         islands_raw = self.get_selected_uv_islands(context)
         if len(islands_raw) < 2:
@@ -283,8 +314,19 @@ class StackSimilarIslands(Operator):
             if len(group) > 1:
                 groups.append(group)
 
+        # Signature des groupes détectés pour éviter tout recalcul inutile pendant le glissement d'un slider
+        current_sig = tuple(
+            tuple((item[0].name, tuple(sorted(f.index for f in item[4]))) for item in grp)
+            for grp in groups
+        )
+        if not self._is_fresh_invoke and getattr(self, "_last_groups_sig", None) == current_sig:
+            return {'FINISHED'}
+        self._last_groups_sig = current_sig
+
         if not groups:
-            self.report({'INFO'}, "No similar UV islands found")
+            if self._is_fresh_invoke:
+                self.report({'INFO'}, "No similar UV islands found")
+            self._is_fresh_invoke = False
             return {'FINISHED'}
 
         stacked_count = 0
@@ -296,15 +338,20 @@ class StackSimilarIslands(Operator):
                 key=lambda idx: (
                     group[idx][5]["is_flipped"],
                     round(group[idx][5]["straightness_error"], 5),
+                    -round(group[idx][5]["max_dist"], 5),
+                    group[idx][0].name,
+                    min(f.index for f in group[idx][4]),
                 ),
             )
             ref_ob, ref_me, ref_bm, ref_uv, ref_island, ref_info = group[ref_idx]
+            backup_island_uvs(ref_ob.name, ref_bm, ref_uv, ref_island, overwrite=self._is_fresh_invoke)
             ref_c = ref_info["centroid"]
 
             for idx, (ob, me, bm, uv, island, info) in enumerate(group):
                 if idx == ref_idx:
                     continue
 
+                backup_island_uvs(ob.name, bm, uv, island, overwrite=self._is_fresh_invoke)
                 rot_angle, flip_x, scale = self.find_best_alignment(ref_info, info)
                 tgt_c = info["centroid"]
                 cos_a = math.cos(rot_angle)
@@ -325,10 +372,13 @@ class StackSimilarIslands(Operator):
         for me in modified_meshes:
             bmesh.update_edit_mesh(me)
 
-        props = getattr(context.scene, "atom_uv", None)
-        if self.auto_show_stacked and props and not getattr(props, "show_stacked_flipped_live", False):
-            if hasattr(bpy.ops.uv, "toolkit_show_stacked_flipped"):
-                bpy.ops.uv.pulsar_show_stacked_flipped()
+        props = getattr(context.scene, "pulsar_uv", None)
+        if self._is_fresh_invoke and self.auto_show_stacked and props and not getattr(props, "show_stacked_flipped_live", False):
+            bpy.ops.uv.pulsar_show_stacked_flipped()
+        else:
+            refresh_all_active_uv_overlays(context)
 
-        self.report({'INFO'}, f"Aligned and stacked {stacked_count} similar island(s)")
+        if self._is_fresh_invoke:
+            self.report({'INFO'}, f"Aligned and stacked {stacked_count} similar island(s)")
+        self._is_fresh_invoke = False
         return {'FINISHED'}

@@ -8,8 +8,8 @@ from mathutils.kdtree import KDTree
 
 class RestoreUvs(Operator):
     bl_idname = "uv.pulsar_restore_uvs"
-    bl_label = "Rebuild UVs"
-    bl_description = "Mirror UVs across mirror axis (applies 'Mirror' modifier if active)."
+    bl_label = "Rebuild Mirrored UVs"
+    bl_description = "Applies 'Mirror' modifier if active. Mirrors UVs across mirror axis."
     bl_options = {'REGISTER', 'UNDO'}
 
     apply_mirror: BoolProperty(

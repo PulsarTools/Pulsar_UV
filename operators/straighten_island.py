@@ -2,6 +2,7 @@ import bpy
 import bmesh
 from bpy.types import Operator
 from bpy.props import EnumProperty, BoolProperty
+from ..utils.uv_utils import fit_island_faces_to_01
 
 
 class StraightenIsland(Operator):
@@ -33,6 +34,11 @@ class StraightenIsland(Operator):
     use_subsurf_data: BoolProperty(
         name="Use Subdivision Surface",
         default=False,
+    )
+    fit_to_01: BoolProperty(
+        name="Fit to 0-1",
+        description="Place the island inside the 0-1 UV space (scales down only if larger than 0-1)",
+        default=True,
     )
 
     @classmethod
@@ -231,6 +237,9 @@ class StraightenIsland(Operator):
                 use_subsurf_data=self.use_subsurf_data,
                 margin=0
             )
+            
+            if self.fit_to_01:
+                fit_island_faces_to_01(island_faces, uv)
 
             for e in bm.edges:
                 e.seam = (e in initial_seams)

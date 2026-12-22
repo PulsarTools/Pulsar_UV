@@ -2,11 +2,13 @@ import bpy
 import bmesh
 from bpy.types import Operator
 
+
 from ..utils.uv_utils import (
     get_bbox,
     calc_bbox_center,
+    refresh_all_active_uv_overlays,
+    backup_island_uvs,
 )
-
 
 class StackIslands(Operator):
     bl_idname = "uv.pulsar_stack_islands"
@@ -103,6 +105,8 @@ class StackIslands(Operator):
                 offset_u = median_point_u - bbox_center[0]
                 offset_v = median_point_v - bbox_center[1]
 
+                backup_island_uvs(ob.name, bm, uv, island)
+
                 for f in island:
                     f.uv_select_set(True)
                     for l in f.loops:
@@ -113,4 +117,5 @@ class StackIslands(Operator):
             bm.uv_select_flush_mode()
             bmesh.update_edit_mesh(me)
 
+        refresh_all_active_uv_overlays(context)
         return {'FINISHED'}

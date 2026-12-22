@@ -21,6 +21,23 @@ _td_gpu_checker_tex = None
 _td_custom_shader = None
 _td_gpu_dirty = True
 
+from bpy.app.handlers import persistent
+
+_td_refresh_timer_pending = False
+
+def _deferred_td_gpu_rebuild():
+    global _td_refresh_timer_pending
+    _td_refresh_timer_pending = False
+    ctx = getattr(bpy, "context", None)
+    scene = getattr(ctx, "scene", None) if ctx else None
+    props = getattr(scene, "pulsar_uv", None)
+    if props and getattr(props, "td_show_live", False):
+        _rebuild_td_gpu_batch(ctx)
+        if getattr(ctx, "screen", None):
+            for area in ctx.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+    return None
 
 def _get_td_checker_shader():
     global _td_custom_shader
@@ -200,9 +217,10 @@ def _rebuild_td_gpu_batch(context):
     else:
         _td_gpu_batch = None
 
-
 def _draw_td_gpu_overlay():
     """Dessine la texture UV Checker multipliée par la couleur de Texel Density."""
+    global _td_gpu_dirty
+
     if _td_gpu_batch is None:
         return
 
@@ -213,6 +231,110 @@ def _draw_td_gpu_overlay():
     shader.bind()
     shader.uniform_sampler("image", tex)
     _td_gpu_batch.draw(shader)
+    gpu.state.blend_set('NONE')
+    gpu.state.depth_test_set('NONE')
+
+_td_groups_gpu_draw_handler = None
+_td_groups_gpu_batch = None
+_td_groups_gpu_dirty = False
+
+
+def _rebuild_td_groups_gpu_batch(context):
+    """Lit les groupes TD en lecture seule (Edit Mode ou Object Mode) et construit le batch GPU."""
+    global _td_groups_gpu_batch, _td_groups_gpu_dirty
+    _td_groups_gpu_dirty = False
+
+    scene = getattr(context, "scene", None)
+    props = getattr(scene, "pulsar_uv", None)
+    if not props or not getattr(props, "td_show_groups_live", False):
+        _td_groups_gpu_batch = None
+        return
+
+    tex_size = int(props.td_texture_size)
+    uv_tile_scale = max(1.0, tex_size / 512.0)
+
+    # Dictionnaire des couleurs des groupes (alpha 0.88 comme la heatmap)
+    group_colors = {}
+    for g in props.td_groups:
+        r, gr, b = g.color
+        group_colors[g.group_id] = (r, gr, b, 0.88)
+    unassigned_color = (0.18, 0.18, 0.18, 0.88)
+
+    coords = []
+    uvs = []
+    colors = []
+
+    if context.mode == 'EDIT_MESH':
+        obs = [ob for ob in context.objects_in_mode_unique_data if ob and ob.type == 'MESH']
+    else:
+        obs = [ob for ob in context.selected_objects if ob and ob.type == 'MESH']
+        if not obs and context.active_object and context.active_object.type == 'MESH':
+            obs = [context.active_object]
+
+    for ob in obs:
+        me = ob.data
+        if not me:
+            continue
+
+        is_edit = (context.mode == 'EDIT_MESH' and me.is_editmode)
+        if is_edit:
+            bm = bmesh.from_edit_mesh(me)
+        else:
+            bm = bmesh.new()
+            bm.from_mesh(me)
+
+        try:
+            if not bm or not bm.is_valid:
+                continue
+            uv = bm.loops.layers.uv.active
+            if uv is None:
+                continue
+
+            # Récupérer le layer d'entiers des groupes (vérifie le nom exact si différent)
+            group_layer = bm.faces.layers.int.get("pulsar_uv_td_group")
+            mat_world = ob.matrix_world
+
+            for f in bm.faces:
+                if not f.is_valid or f.hide or len(f.loops) < 3:
+                    continue
+
+                gid = f[group_layer] if group_layer is not None else -1
+                rgba = group_colors.get(gid, unassigned_color)
+
+                f_verts = [mat_world @ (l.vert.co + l.vert.normal * 0.0005) for l in f.loops]
+                f_uvs = [(l[uv].uv.x * uv_tile_scale, l[uv].uv.y * uv_tile_scale) for l in f.loops]
+                p0 = f_verts[0]
+                uv0 = f_uvs[0]
+                for i in range(1, len(f_verts) - 1):
+                    coords.extend((p0, f_verts[i], f_verts[i + 1]))
+                    uvs.extend((uv0, f_uvs[i], f_uvs[i + 1]))
+                    colors.extend((rgba, rgba, rgba))
+        finally:
+            if not is_edit:
+                bm.free()
+
+    if coords:
+        shader = _get_td_checker_shader()
+        _td_groups_gpu_batch = batch_for_shader(
+            shader,
+            'TRIS',
+            {"pos": coords, "texCoord": uvs, "color": colors},
+        )
+    else:
+        _td_groups_gpu_batch = None
+
+def _draw_td_groups_gpu_overlay():
+    """Dessine la texture UV Checker multipliée par la couleur du groupe TD."""
+    if _td_groups_gpu_batch is None:
+        return
+
+    tex = _get_td_checker_gpu_texture()
+    shader = _get_td_checker_shader()
+    gpu.state.blend_set('ALPHA')
+    gpu.state.depth_test_set('LESS_EQUAL')
+    shader.bind()
+    shader.uniform_sampler("image", tex)
+    _td_groups_gpu_batch.draw(shader)
     gpu.state.blend_set('NONE')
     gpu.state.depth_test_set('NONE')
 
@@ -508,31 +630,7 @@ class PULSARUV_OT_td_group_add(Operator):
         props.td_groups_index = len(props.td_groups) - 1
         export_td_presets_to_disk(props)
         return {'FINISHED'}
-
-
-def sync_viewport_group_colors(context):
-    """Met à jour les couleurs du viewport si le calque d'affichage est actif."""
-    props = context.scene.pulsar_uv
-    group_colors = {}
-    for g in props.td_groups:
-        r, gr, b = g.color
-        group_colors[g.group_id] = (r, gr, b, 1.0)
-    unassigned_color = (0.18, 0.18, 0.18, 1.0)
-
-    for ob in context.objects_in_mode_unique_data:
-        me = ob.data
-        bm = bmesh.from_edit_mesh(me)
-        color_layer = bm.loops.layers.color.get("UVToolkit_TD_Groups")
-        if color_layer is None:
-            continue
-        group_layer = bm.faces.layers.int.get("pulsar_uv_td_group")
-        for f in bm.faces:
-            gid = f[group_layer] if group_layer else 0
-            rgba = group_colors.get(gid, unassigned_color)
-            for l in f.loops:
-                l[color_layer] = rgba
-        bmesh.update_edit_mesh(me)
-
+  
 
 class PULSARUV_OT_td_group_remove(Operator):
     bl_idname = "uv.pulsar_td_group_remove"
@@ -563,9 +661,8 @@ class PULSARUV_OT_td_group_remove(Operator):
         props.td_groups.remove(props.td_groups_index)
         props.td_groups_index = max(0, min(props.td_groups_index, len(props.td_groups) - 1))
 
-        if context.mode == 'EDIT_MESH':
-            sync_viewport_group_colors(context)
-        export_td_presets_to_disk(props)
+        refresh_td_group_colors_in_viewport(context)
+        export_td_presets_to_disk(props)        
         return {'FINISHED'}
 
 
@@ -610,22 +707,19 @@ class PULSARUV_OT_td_group_assign(Operator):
                 count += 1
             bmesh.update_edit_mesh(me)
 
-        # Mettre à jour automatiquement les couleurs dans le viewport si Show Groups est actif
-        sync_viewport_group_colors(context)
+        refresh_td_group_colors_in_viewport(context)
 
-        self.report({'INFO'}, f"Assigned {count} island(s) to '{group.name}' ({target_td:.0f} px/m)")
-        from ..ui import panel; panel._TD_GROUP_COUNTS_STAMP = None
-        
         if getattr(props, "td_show_live", False):
             _rebuild_td_gpu_batch(context)
             if context.screen:
                 for area in context.screen.areas:
                     if area.type == 'VIEW_3D':
                         area.tag_redraw()
-                        
+
+        self.report({'INFO'}, f"Assigned {count} island(s) to '{group.name}' ({target_td:.0f} px/m)")
+        from ..ui import panel; panel._TD_GROUP_COUNTS_STAMP = None
         return {'FINISHED'}
         
-
 
 class PULSARUV_OT_td_group_apply(Operator):
     bl_idname = "uv.pulsar_td_group_apply"
@@ -726,6 +820,8 @@ class PULSARUV_OT_td_group_apply(Operator):
                 bm.uv_select_flush_mode()
             bmesh.update_edit_mesh(me)
 
+        refresh_td_group_colors_in_viewport(context)
+
         if getattr(props, "td_show_live", False):
             _rebuild_td_gpu_batch(context)
             if context.screen:
@@ -737,81 +833,170 @@ class PULSARUV_OT_td_group_apply(Operator):
         self.report({'INFO'}, f"Applied TD to {applied_islands} island(s) ({scope_label})")
         return {'FINISHED'}
 
-
-_td_groups_prev_show_faces = {}
+_td_groups_gpu_draw_handler = None
+_td_groups_gpu_batch = None
 
 
 class PULSARUV_OT_td_show_groups(Operator):
     bl_idname = "uv.pulsar_td_show_groups"
     bl_label = "Show Groups"
-    bl_description = "Toggle TD Group color visualization in the 3D Viewport"
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_description = "Toggle live TD Group color visualization in the 3D Viewport"
+    bl_options = {'REGISTER'}
+
+    _timer = None
+    _last_stamp = None
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'EDIT_MESH'
+        return context.mode in {'EDIT_MESH', 'OBJECT'}
+
+    def _compute_groups_stamp(self, context):
+        """Signature légère des objets et des groupes TD."""
+        mode = context.mode
+        if mode == 'EDIT_MESH':
+            obs = [ob for ob in context.objects_in_mode_unique_data if ob and ob.type == 'MESH']
+        else:
+            obs = [ob for ob in context.selected_objects if ob and ob.type == 'MESH']
+            if not obs and context.active_object and context.active_object.type == 'MESH':
+                obs = [context.active_object]
+
+        groups_sig = tuple(
+            (g.group_id, round(g.color[0], 3), round(g.color[1], 3), round(g.color[2], 3))
+            for g in context.scene.pulsar_uv.td_groups
+        )
+        return (
+            mode,
+            tuple((ob.name, ob.data.name, len(ob.data.vertices), tuple(ob.scale)) for ob in obs),
+            int(context.scene.pulsar_uv.td_texture_size),
+            groups_sig,
+        )
+
+    def _cleanup(self, context):
+        global _td_groups_gpu_draw_handler, _td_groups_gpu_batch
+        if self._timer is not None and context.window_manager:
+            context.window_manager.event_timer_remove(self._timer)
+            self._timer = None
+        if _td_groups_gpu_draw_handler is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(_td_groups_gpu_draw_handler, 'WINDOW')
+            _td_groups_gpu_draw_handler = None
+        _td_groups_gpu_batch = None
+        if context.screen:
+            for area in context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+
+    def modal(self, context, event):
+        if event.type == 'Z' and event.ctrl:
+            from ..utils.uv_utils import set_operator_adjusting
+            set_operator_adjusting(False)
+    
+        global _td_groups_gpu_dirty
+        scene = getattr(context, "scene", None)
+        props = getattr(scene, "pulsar_uv", None)
+        if not props or not getattr(props, "td_show_groups_live", False):
+            self._cleanup(context)
+            return {'CANCELLED'}
+
+        should_rebuild = _td_groups_gpu_dirty
+        if event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'RELEASE':
+            should_rebuild = True
+        elif event.type == 'TIMER':
+            stamp = self._compute_groups_stamp(context)
+            if stamp != self._last_stamp:
+                self._last_stamp = stamp
+                should_rebuild = True
+
+        if should_rebuild and context.mode in {'EDIT_MESH', 'OBJECT'}:
+            _rebuild_td_groups_gpu_batch(context)
+            if context.screen:
+                for area in context.screen.areas:
+                    if area.type == 'VIEW_3D':
+                        area.tag_redraw()
+
+        return {'PASS_THROUGH'}
 
     def execute(self, context):
-        global _td_groups_prev_show_faces
+        global _td_groups_gpu_draw_handler, _td_groups_gpu_batch
         scene = context.scene
         props = scene.pulsar_uv
-        
-        if getattr(props, "show_stacked_flipped_live", False): 
-            bpy.ops.uv.pulsar_show_stacked_flipped()
-
-        # Si le mode Heatmap (Show TD) est actif, le désactiver proprement d'abord
-        if not props.td_show_groups_live and props.td_show_live:
-            bpy.ops.uv.pulsar_toggle_live_td_viewport()
-
-        props.td_show_groups_live = not props.td_show_groups_live
 
         if props.td_show_groups_live:
-            for ob in context.objects_in_mode_unique_data:
-                me = ob.data
-                bm = bmesh.from_edit_mesh(me)
-                if bm.loops.layers.color.get("UVToolkit_TD_Groups") is None:
-                    bm.loops.layers.color.new("UVToolkit_TD_Groups")
-                bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-                if "UVToolkit_TD_Groups" in me.color_attributes:
-                    me.color_attributes.active_color = me.color_attributes["UVToolkit_TD_Groups"]
-
-            sync_viewport_group_colors(context)
-
-            for area in context.screen.areas:
-                if area.type == 'VIEW_3D':
-                    for space in area.spaces:
-                        if space.type == 'VIEW_3D':
-                            if space.shading.type == 'SOLID':
-                                space.shading.color_type = 'VERTEX'
-                            if hasattr(space.overlay, "show_faces"):
-                                _td_groups_prev_show_faces[space.as_pointer()] = space.overlay.show_faces
-                                space.overlay.show_faces = False
-
-            self.report({'INFO'}, "TD Groups Display ON")
-        else:
-            for ob in context.objects_in_mode_unique_data:
-                me = ob.data
-                bm = bmesh.from_edit_mesh(me)
-                color_layer = bm.loops.layers.color.get("UVToolkit_TD_Groups")
-                if color_layer is not None:
-                    bm.loops.layers.color.remove(color_layer)
-                    bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-            for area in context.screen.areas:
-                if area.type == 'VIEW_3D':
-                    for space in area.spaces:
-                        if space.type == 'VIEW_3D':
-                            if space.shading.type == 'SOLID':
-                                space.shading.color_type = 'MATERIAL'
-                            if hasattr(space.overlay, "show_faces"):
-                                prev = _td_groups_prev_show_faces.pop(space.as_pointer(), True)
-                                space.overlay.show_faces = prev
-
+            props.td_show_groups_live = False
+            self._cleanup(context)
             self.report({'INFO'}, "TD Groups Display OFF")
+            return {'FINISHED'}
 
-        return {'FINISHED'}
-        
+        if getattr(props, "show_stacked_flipped_live", False):
+            bpy.ops.uv.pulsar_show_stacked_flipped()
+        if getattr(props, "td_show_live", False):
+            bpy.ops.uv.pulsar_toggle_live_td_viewport()
+
+        props.td_show_groups_live = True
+        self._last_stamp = self._compute_groups_stamp(context)
+        _rebuild_td_groups_gpu_batch(context)
+
+        if _td_groups_gpu_draw_handler is None:
+            _td_groups_gpu_draw_handler = bpy.types.SpaceView3D.draw_handler_add(
+                _draw_td_groups_gpu_overlay, (), 'WINDOW', 'POST_VIEW'
+            )
+
+        if context.screen:
+            for area in context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.25, window=context.window)
+        wm.modal_handler_add(self)
+        self.report({'INFO'}, "TD Groups Display ON")
+        return {'RUNNING_MODAL'}
+
+@persistent
+def _on_undo_redo_refresh_td_overlays(dummy):
+    """Rafraîchit immédiatement les overlays GPU TD et Groupes après un Ctrl+Z / Ctrl+Shift+Z."""
+    from ..utils.uv_utils import is_operator_adjusting
+    if is_operator_adjusting():
+        return
+    
+    ctx = getattr(bpy, "context", None)
+    scene = getattr(ctx, "scene", None) if ctx else None
+    props = getattr(scene, "pulsar_uv", None)
+    if not props:
+        return
+
+    updated = False
+    if getattr(props, "td_show_groups_live", False):
+        _rebuild_td_groups_gpu_batch(ctx)
+        updated = True
+    if getattr(props, "td_show_live", False):
+        _rebuild_td_gpu_batch(ctx)
+        updated = True
+
+    if updated and getattr(ctx, "screen", None):
+        for area in ctx.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+def register_td_undo_handlers():
+    if _on_undo_redo_refresh_td_overlays not in bpy.app.handlers.undo_post:
+        bpy.app.handlers.undo_post.append(_on_undo_redo_refresh_td_overlays)
+    if _on_undo_redo_refresh_td_overlays not in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.append(_on_undo_redo_refresh_td_overlays)
+
+def unregister_td_undo_handlers():
+    if _on_undo_redo_refresh_td_overlays in bpy.app.handlers.undo_post:
+        bpy.app.handlers.undo_post.remove(_on_undo_redo_refresh_td_overlays)
+    if _on_undo_redo_refresh_td_overlays in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.remove(_on_undo_redo_refresh_td_overlays)
+
+
+def unregister_td_groups_gpu_handler():
+    global _td_groups_gpu_draw_handler, _td_groups_gpu_batch
+    if _td_groups_gpu_draw_handler is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_td_groups_gpu_draw_handler, 'WINDOW')
+        _td_groups_gpu_draw_handler = None
+    _td_groups_gpu_batch = None
+       
         
 class PULSARUV_OT_td_group_select(Operator):
     bl_idname = "uv.pulsar_td_group_select"
@@ -864,9 +1049,6 @@ class PULSARUV_OT_td_group_select(Operator):
 
 # --- VISUALISATION DE LA TEXEL DENSITY (SANS CONFLIT MODAL NI TIMER) ---
 
-_td_is_updating = False
-_td_prev_show_faces = {}
-
 
 def td_ratio_to_heatmap_rgba(ratio):
     """
@@ -884,70 +1066,115 @@ def td_ratio_to_heatmap_rgba(ratio):
     r, g, b = colorsys.hsv_to_rgb(hue, 0.92, 0.95)
     return (r, g, b, 1.0)
 
-
-class PULSARUV_OT_refresh_live_td_viewport(Operator):
-    bl_idname = "uv.pulsar_refresh_live_td_viewport"
-    bl_label = "Refresh TD Overlay"
-    bl_description = "Refresh the Texel Density heatmap colors in the 3D Viewport"
-    bl_options = {'REGISTER'}
-
-    @classmethod
-    def poll(cls, context):
-        props = getattr(context.scene, "pulsar_uv", None)
-        return context.mode in {'EDIT_MESH', 'OBJECT'} and getattr(props, "td_show_live", False)
-
-    def execute(self, context):
-        _rebuild_td_gpu_batch(context)
-        if context.screen:
-            for area in context.screen.areas:
-                if area.type == 'VIEW_3D':
-                    area.tag_redraw()
-        return {'FINISHED'}
-
-
 class PULSARUV_OT_toggle_live_td_viewport(Operator):
     bl_idname = "uv.pulsar_toggle_live_td_viewport"
     bl_label = "Show TD in Viewport"
-    bl_description = "Toggle Texel Density heatmap in the 3D Viewport (Blue = High, Green = Target, Red = Low)"
+    bl_description = "Toggle live Texel Density heatmap in the 3D Viewport (Blue = High, Green = Target, Red = Low)"
     bl_options = {'REGISTER'}
+
+    _timer = None
+    _last_stamp = None
 
     @classmethod
     def poll(cls, context):
         return context.mode in {'EDIT_MESH', 'OBJECT'}
+
+    def _compute_mesh_stamp(self, context):
+        """Signature légère des objets/maillages actifs sans créer de BMesh."""
+        mode = context.mode
+        if mode == 'EDIT_MESH':
+            obs = [ob for ob in context.objects_in_mode_unique_data if ob and ob.type == 'MESH']
+        else:
+            obs = [ob for ob in context.selected_objects if ob and ob.type == 'MESH']
+        return (
+            mode,
+            tuple((ob.name, ob.data.name, len(ob.data.vertices), tuple(ob.scale)) for ob in obs),
+            int(context.scene.pulsar_uv.td_texture_size),
+            round(context.scene.pulsar_uv.td_reference_value, 2),
+        )
+
+    def _cleanup(self, context):
+        global _td_gpu_draw_handler, _td_gpu_batch
+        if self._timer is not None and context.window_manager:
+            context.window_manager.event_timer_remove(self._timer)
+            self._timer = None
+        if _td_gpu_draw_handler is not None:
+            bpy.types.SpaceView3D.draw_handler_remove(_td_gpu_draw_handler, 'WINDOW')
+            _td_gpu_draw_handler = None
+        _td_gpu_batch = None
+        if context.screen:
+            for area in context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
+
+    def modal(self, context, event):
+        if event.type == 'Z' and event.ctrl:
+            from ..utils.uv_utils import set_operator_adjusting
+            set_operator_adjusting(False)
+
+        scene = getattr(context, "scene", None)
+        props = getattr(scene, "pulsar_uv", None)
+        if not props or not getattr(props, "td_show_live", False):
+            self._cleanup(context)
+            return {'CANCELLED'}
+
+        # Mettre à jour après un relâchement de souris/clavier (fin d'un scale, grab, rotate, pack)
+        # ou lors d'un changement de sélection/paramètre détecté au tick du timer
+        should_rebuild = False
+        if event.type in {'LEFTMOUSE', 'RET', 'NUMPAD_ENTER'} and event.value == 'RELEASE':
+            should_rebuild = True
+        elif event.type == 'TIMER':
+            stamp = self._compute_mesh_stamp(context)
+            if stamp != self._last_stamp:
+                self._last_stamp = stamp
+                should_rebuild = True
+
+        if should_rebuild and context.mode in {'EDIT_MESH', 'OBJECT'}:
+            _rebuild_td_gpu_batch(context)
+            if context.screen:
+                for area in context.screen.areas:
+                    if area.type == 'VIEW_3D':
+                        area.tag_redraw()
+
+        return {'PASS_THROUGH'}
 
     def execute(self, context):
         global _td_gpu_draw_handler, _td_gpu_batch
         scene = context.scene
         props = scene.pulsar_uv
 
-        if not props.td_show_live:
-            if getattr(props, "show_stacked_flipped_live", False):
-                bpy.ops.uv.pulsar_show_stacked_flipped()
-            if getattr(props, "td_show_groups_live", False):
-                bpy.ops.uv.pulsar_td_show_groups()
-
-        props.td_show_live = not props.td_show_live
-
+        # Si déjà actif : éteindre (le modal actif détectera td_show_live == False et se fermera)
         if props.td_show_live:
-            _rebuild_td_gpu_batch(context)
-            if _td_gpu_draw_handler is None:
-                _td_gpu_draw_handler = bpy.types.SpaceView3D.draw_handler_add(
-                    _draw_td_gpu_overlay, (), 'WINDOW', 'POST_VIEW'
-                )
-            self.report({'INFO'}, "TD Heatmap ON (Blue = High, Green = Target, Red = Low)")
-        else:
-            if _td_gpu_draw_handler is not None:
-                bpy.types.SpaceView3D.draw_handler_remove(_td_gpu_draw_handler, 'WINDOW')
-                _td_gpu_draw_handler = None
-            _td_gpu_batch = None
+            props.td_show_live = False
+            self._cleanup(context)
             self.report({'INFO'}, "TD Heatmap OFF")
+            return {'FINISHED'}
+
+        if getattr(props, "show_stacked_flipped_live", False):
+            bpy.ops.uv.pulsar_show_stacked_flipped()
+        if getattr(props, "td_show_groups_live", False):
+            bpy.ops.uv.pulsar_td_show_groups()
+
+        props.td_show_live = True
+        self._last_stamp = self._compute_mesh_stamp(context)
+        _rebuild_td_gpu_batch(context)
+
+        if _td_gpu_draw_handler is None:
+            _td_gpu_draw_handler = bpy.types.SpaceView3D.draw_handler_add(
+                _draw_td_gpu_overlay, (), 'WINDOW', 'POST_VIEW'
+            )
 
         if context.screen:
             for area in context.screen.areas:
                 if area.type == 'VIEW_3D':
                     area.tag_redraw()
 
-        return {'FINISHED'}
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.25, window=context.window)
+        wm.modal_handler_add(self)
+        self.report({'INFO'}, "TD Heatmap Live ON")
+        return {'RUNNING_MODAL'}
+
 
 def unregister_td_gpu_handler():
     global _td_gpu_draw_handler, _td_gpu_batch

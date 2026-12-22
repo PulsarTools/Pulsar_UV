@@ -17,7 +17,7 @@ class AlignUv(Operator):
             ('MAX_U', 'Max X', ''),
             ('MIN_U', 'Min X', ''),
             ('MAX_V', 'Max Y', ''),
-            ('MIN_V', 'Max Y', ''),
+            ('MIN_V', 'Min Y', ''),
         ],
     )
 
@@ -87,7 +87,10 @@ class AlignUv(Operator):
         for ob in context.objects_in_mode_unique_data:
             me = ob.data
             bm = bmesh.from_edit_mesh(me)
-            uv = bm.loops.layers.uv.verify()
+            uv = bm.loops.layers.uv.active
+            if not uv:
+                continue
+
             islands = self.get_selected_uv_islands(bm, uv, uv_mode)
             if islands:
                 objects_islands.append((me, bm, uv, islands))
@@ -120,10 +123,12 @@ class AlignUv(Operator):
 
                 for f in island:
                     for l in f.loops:
-                        u, v = l[uv].uv
-                        l[uv].uv = (u + offset_u, v + offset_v)
+                        l[uv].uv.x += offset_u
+                        l[uv].uv.y += offset_v
 
             bmesh.update_edit_mesh(me)
+
+        return {'FINISHED'}
 
     def align_vertices(self, context):
         uv_mode = context.scene.tool_settings.uv_select_mode
@@ -133,15 +138,15 @@ class AlignUv(Operator):
         for ob in context.objects_in_mode_unique_data:
             me = ob.data
             bm = bmesh.from_edit_mesh(me)
-            uv = bm.loops.layers.uv.verify()
+            uv = bm.loops.layers.uv.active
+            if not uv:
+                continue
 
-            # 1. Repérer toutes les boucles sélectionnées selon le mode actif
             selected_loops = []
             for f in bm.faces:
                 if not f.select:
                     continue
                 for l in f.loops:
-                    is_sel = False
                     if uv_mode == 'VERTEX':
                         is_sel = l.uv_select_vert
                     elif uv_mode == 'EDGE':
@@ -158,11 +163,15 @@ class AlignUv(Operator):
             if not selected_loops:
                 continue
 
-            # 2. Inclure toutes les boucles soudées (même sommet 3D + mêmes coordonnées UV)
-            # pour éviter de désouder le maillage UV lors du déplacement
-            loops_to_move = set(selected_loops)
+            loops_to_move = set()
+            processed_keys = set()
             for l in selected_loops:
                 orig_uv = l[uv].uv.to_tuple(5)
+                key = (l.vert.index, orig_uv)
+                if key in processed_keys:
+                    continue
+                processed_keys.add(key)
+
                 for linked_l in l.vert.link_loops:
                     if linked_l.face.select and linked_l[uv].uv.to_tuple(5) == orig_uv:
                         loops_to_move.add(linked_l)
@@ -184,11 +193,13 @@ class AlignUv(Operator):
         for me, bm, uv, loops_to_move in objects_loops:
             for l in loops_to_move:
                 if self.align_uv in ('MAX_U', 'MIN_U'):
-                    l[uv].uv[0] = target_val
+                    l[uv].uv.x = target_val
                 else:
-                    l[uv].uv[1] = target_val
+                    l[uv].uv.y = target_val
 
             bmesh.update_edit_mesh(me)
+
+        return {'FINISHED'}
 
     def execute(self, context):
         scene = context.scene
@@ -197,10 +208,8 @@ class AlignUv(Operator):
             return {'CANCELLED'}
 
         if scene.pulsar_uv.align_mode == 'VERTICES':
-            self.align_vertices(context)
-        else:
-            self.align_islands(context)
-        return {'FINISHED'}
+            return self.align_vertices(context)
+        return self.align_islands(context)
 
     def draw(self, context):
         scene = context.scene

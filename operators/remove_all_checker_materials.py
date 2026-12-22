@@ -1,5 +1,6 @@
 import bpy
 import bmesh
+from ..properties import _CHECKER_SRC_CACHE
 
 
 class RemoveAllCheckerMaterials(bpy.types.Operator):
@@ -10,36 +11,32 @@ class RemoveAllCheckerMaterials(bpy.types.Operator):
 
     def remove_checker_material_slot(self, ob):
         for index, slot in enumerate(ob.material_slots):
-            if slot.material \
-            and slot.material.name.startswith("uv_checker_material"):
+            if slot.material and slot.material.name.startswith("uv_checker_material"):
                 ob.active_material_index = index
                 break
         bpy.ops.object.material_slot_remove()
 
     def execute(self, context):
         mesh_objects = [ob for ob in bpy.data.objects if ob.type == 'MESH']
-        objects_has_init_material = \
-            [ob for ob in mesh_objects if "uv_toolkit_init_material" in ob]
-        objects_has_checker_material = \
-            [ob for ob in mesh_objects if "uv_toolkit_checker_material" in ob]
+        objects_has_init_material = [ob for ob in mesh_objects if "uv_toolkit_init_material" in ob]
+        objects_has_checker_material = [ob for ob in mesh_objects if "uv_toolkit_checker_material" in ob]
         objects_has_multiple_materials = []
         for ob in mesh_objects:
-            if not "uv_toolkit_multiple_materials" in ob \
-            or not bpy.ops.object.mode_set.poll():
+            if "uv_toolkit_multiple_materials" not in ob or not bpy.ops.object.mode_set.poll():
                 continue
             objects_has_multiple_materials.append(ob)
 
         for ob in objects_has_init_material:
             init_material_name = ob["uv_toolkit_init_material"]
             init_material = bpy.data.materials.get(init_material_name)
-            if init_material:
+            if init_material and ob.data.polygons:
                 material_index = ob.data.polygons[0].material_index
                 ob.active_material_index = material_index
                 ob.active_material = init_material
-            del(ob["uv_toolkit_init_material"])
+            del ob["uv_toolkit_init_material"]
 
         for ob in objects_has_checker_material:
-            del(ob["uv_toolkit_checker_material"])
+            del ob["uv_toolkit_checker_material"]
 
         if objects_has_multiple_materials:
             view_layer = context.view_layer
@@ -73,7 +70,7 @@ class RemoveAllCheckerMaterials(bpy.types.Operator):
                     for f in bm.faces:
                         f.material_index = f[material_idx_layer]
                     bm.faces.layers.int.remove(material_idx_layer)
-                    del(ob["uv_toolkit_multiple_materials"])
+                    del ob["uv_toolkit_multiple_materials"]
             # Restore initial selected objects
             bpy.ops.object.mode_set(mode='OBJECT')
             for ob in objects_has_multiple_materials:
@@ -83,14 +80,18 @@ class RemoveAllCheckerMaterials(bpy.types.Operator):
             view_layer.objects.active = initial_active_ob
             bpy.ops.object.mode_set(mode=initial_mode)
 
-        for image in bpy.data.images:
-            if image.name.startswith("uv_checker_map"):
+        # Nettoyer les images checker intégrées et les tampons tuilés Solid
+        for image in list(bpy.data.images):
+            if image.name.startswith("uv_checker_map") or image.name.startswith("uv_checker_solid_buf_"):
                 bpy.data.images.remove(image)
 
-        for mat in bpy.data.materials:
+        # Vider le cache mémoire des pixels sources
+        _CHECKER_SRC_CACHE.clear()
+
+        for mat in list(bpy.data.materials):
             if mat.name.startswith("uv_checker_material"):
                 bpy.data.materials.remove(mat)
-                
+
         # Restaurer l'état exact du Viewport 3D d'avant le checker
         prev_type = context.scene.get("_pulsar_prev_shading_type")
         prev_color = context.scene.get("_pulsar_prev_color_type")
@@ -105,5 +106,5 @@ class RemoveAllCheckerMaterials(bpy.types.Operator):
             del context.scene["_pulsar_prev_shading_type"]
         if "_pulsar_prev_color_type" in context.scene:
             del context.scene["_pulsar_prev_color_type"]
-        
+
         return {'FINISHED'}

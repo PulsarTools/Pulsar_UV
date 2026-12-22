@@ -13,7 +13,7 @@ def keymap_register(wm):
         (area_name, space,
             item_id, button, value,
             shift_state, ctrl_state, alt_state,
-            pie_name) = items
+            pie_name) = items[:9]
         km = wm.keyconfigs.addon.keymaps.new(name=area_name, space_type=space)
         kmi = km.keymap_items.new(
             item_id, button, value,

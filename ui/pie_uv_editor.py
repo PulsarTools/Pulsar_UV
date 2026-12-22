@@ -6,7 +6,7 @@ from ..utils.ui_utils import get_operator_name, get_icons_set
 
 class PieUvEditor(Menu):
     bl_idname = "PULSARUV_MT_pie_uv_editor"
-    bl_label = "Pulsar UV"
+    bl_label = "PIE menu - UV Editor"
 
     def pie_item(self, context, pie_property, custom_op, custom_op_name):
         icons_coll = get_icons_set(context, pie_menu=True)
@@ -18,30 +18,63 @@ class PieUvEditor(Menu):
             else:
                 op_name = get_operator_name(context, custom_op)
             pie.operator("uv.pulsar_execute_custom_op", text=op_name).exec_op = custom_op
+
         elif pie_property == "MARK_SEAM":
             pie.operator("uv.mark_seam", text="Mark Seam",
-                         icon_value=icons_coll["mark_seam"].icon_id).clear = False
+                        icon_value=icons_coll["mark_seam"].icon_id).clear = False
+            
         elif pie_property == "CLEAR_SEAM":
             pie.operator("uv.mark_seam", text="Clear Seam",
-                         icon_value=icons_coll["clear_seam"].icon_id).clear = True
+                        icon_value=icons_coll["clear_seam"].icon_id).clear = True
+            
         elif pie_property == "PIN":
             pie.operator("uv.pin", text="Pin",
-                         icon_value=icons_coll["pin_uv"].icon_id).clear = False
+                        icon_value=icons_coll["pin_uv"].icon_id).clear = False
+            
         elif pie_property == "UNPIN":
             pie.operator("uv.pin", text="Unpin",
-                         icon_value=icons_coll["unpin_uv"].icon_id).clear = True
+                        icon_value=icons_coll["unpin_uv"].icon_id).clear = True
+
         elif pie_property == "DISABLE":
             pie.separator()
-        elif pie_property == "uv.pulsar_center_cursor_and_frame_all":
-            pie.operator(pie_property)
+
+        elif pie_property == "pulsar.uv_cutter":
+            pie.operator("pulsar.uv_cutter", text="UV Cutter", icon='MOD_EDGESPLIT')
+
+        elif pie_property == "pulsar.uv_stitcher":
+            pie.operator("pulsar.uv_stitcher", text="UV Stitcher", icon='AUTOMERGE_ON')        
+
+        elif pie_property == "uv.pulsar_smart_uv_plus":
+            pie.operator("uv.pulsar_smart_uv_plus", text="Smart UV+", icon='MOD_UVPROJECT')
+
+        elif pie_property == "uv.pulsar_check_uv_integrity":
+            pie.operator("uv.pulsar_check_uv_integrity", text="Check UV Integrity", icon='EDGESEL')
+
+        elif pie_property == "uv.pulsar_restack_islands":
+            pie.operator("uv.pulsar_restack_islands", text="Restack Islands", icon='NODE_COMPOSITING')
+
+
         else:
             icon_name = pie_property[11:]
-            if icon_name == "align_uv":
-                icon_name = "align_uv_min_y"
+
+        # Correspondances entre idname et nom du fichier PNG dans icons_coll
+        icon_aliases = {
+            "align_uv": "align_uv_min_y",
+            "normalize": "fit_to_bounds",
+            "unfold": "unwrap_selected",
+            "seams_sharp_from_uv_islands": "sharp_edges_from_uv_islands",
+        }
+        icon_name = icon_aliases.get(icon_name, icon_name)
+
+        if icon_name in icons_coll:
             pie.operator(pie_property, icon_value=icons_coll[icon_name].icon_id)
+        else:
+            pie.operator(pie_property)
 
     def draw(self, context):
         addon_prefs = get_addon_preferences()
+        if not addon_prefs: return
+
         self.pie_item(context,
                       addon_prefs.pie_uv_editor_left,
                       addon_prefs.pie_uv_editor_custom_op_left,

@@ -1,5 +1,4 @@
-import os
-
+import json
 from bpy.types import Operator
 from bpy.props import StringProperty
 from bpy_extras.io_utils import ExportHelper
@@ -10,27 +9,32 @@ from ..functions import get_addon_preferences
 class ExportSettings(Operator, ExportHelper):
     bl_idname = "uv.pulsar_export_settings"
     bl_label = "Export Settings"
-    bl_description = "Export addon settings"
+    bl_description = "Export add-on preferences to a file"
 
-    filename_ext = ".ini"
+    filename_ext = ".json"
 
     filter_glob: StringProperty(
-        default="*.ini",
+        default="*.json",
         options={'HIDDEN'},
         maxlen=2000,
     )
 
-    def get_addon_properties(self):
-        addon_prefs_path = \
-            os.path.split(__file__)[0][:-9] + "addon_preferences.py"
-        with open(addon_prefs_path, 'r', encoding='utf-8') as file:
-            for line in file:
-                if ": EnumProperty" in line or ": StringProperty" in line:
-                    yield line.split(" ")[4][:-1]
-
     def execute(self, _context):
+        prefs = get_addon_preferences()
+        data = {}
+
+        # Récupère automatiquement toutes les propriétés définies dans PulsarUVPreferences
+        for prop in prefs.bl_rna.properties:
+            if prop.is_readonly or prop.identifier in {'rna_type', 'bl_idname'}:
+                continue
+            val = getattr(prefs, prop.identifier)
+            # Convertit les tableaux/vecteurs Blender (couleurs, etc.) en listes JSON valides
+            if hasattr(val, "__iter__") and not isinstance(val, str):
+                val = list(val)
+            data[prop.identifier] = val
+
         with open(self.filepath, 'w', encoding='utf-8') as file:
-            for addon_property in self.get_addon_properties():
-                value = getattr(get_addon_preferences(), addon_property)
-                file.write(f"{addon_property}='{value}'\n")
+            json.dump(data, file, indent=4, ensure_ascii=False)
+
+        self.report({'INFO'}, "Settings exported successfully")
         return {'FINISHED'}

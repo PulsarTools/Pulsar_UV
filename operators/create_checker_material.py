@@ -4,9 +4,8 @@ from collections import defaultdict
 import bpy
 import bmesh
 from bpy.props import IntProperty, StringProperty
-
 from ..functions import get_addon_preferences
-
+from ..properties import apply_checker_tiling
 
 
 
@@ -66,7 +65,14 @@ class CheckerMaterial(bpy.types.Operator):
         idx = 0 if self.checker_style.upper() == "A" else min(1, len(files) - 1)
         return os.path.join(folder, files[idx])
 
-    def get_uv_checker_map(self, _context):
+    def get_uv_checker_map(self, context):
+        if self.checker_style.upper() == "CUSTOM":
+            custom_img = context.scene.pulsar_uv.checker_custom_image
+            if custom_img is None:
+                self.report({'WARNING'}, "Select or open a custom checker image first.")
+                return None
+            return custom_img
+
         img_path = self._find_checker_image()
         if not img_path or not os.path.isfile(img_path):
             self.report({'WARNING'}, f"Checker image not found for Style {self.checker_style} ({self.checker_resolution})")
@@ -81,25 +87,32 @@ class CheckerMaterial(bpy.types.Operator):
             img = bpy.data.images.load(img_path)
             img.name = checker_name
         return bpy.data.images[checker_name]
-
+    
     def get_uv_checker_material(self, _context, uv_checker_map):
         checker_name = uv_checker_map.name
-        material_name = checker_name.replace("uv_checker_map",
-                                             "uv_checker_material")
+        if checker_name.startswith("uv_checker_map"):
+            material_name = checker_name.replace("uv_checker_map", "uv_checker_material", 1)
+        else:
+            material_name = f"uv_checker_material_{checker_name}"
+
         if len(material_name) > 63:
             material_name = material_name[0:63]
-        if bpy.data.materials.get(material_name) is None:
+
+        mat = bpy.data.materials.get(material_name)
+        if mat is None:
             mat = bpy.data.materials.new(material_name)
             mat.use_nodes = True
             nodes = mat.node_tree.nodes
             nodes.remove(nodes["Principled BSDF"])
             node_texture = nodes.new(type="ShaderNodeTexImage")
-            node_texture.image = bpy.data.images[checker_name]
+            node_texture.image = uv_checker_map
             node_texture.location = -20, 300
             links = mat.node_tree.links
             links.new(node_texture.outputs[0],
                       nodes.get("Material Output").inputs[0])
-        return bpy.data.materials.get(material_name)
+
+        mat["_pulsar_src_image_name"] = uv_checker_map.name
+        return mat
 
     def backup_active_material(self, context, ob, bm, multiple_materials):
         if multiple_materials:
@@ -124,14 +137,6 @@ class CheckerMaterial(bpy.types.Operator):
                         context.object.active_material.use_fake_user = True
                         ob["uv_toolkit_init_material"] = material.name
 
-    def set_viewport_shading(self, context):
-        workspace = context.workspace
-        current_workspace = workspace.screens[0].areas
-        for area in context.screen.areas:
-            if area.type == 'VIEW_3D':
-                for space in area.spaces:
-                    if space.type == 'VIEW_3D' and space.shading.type in {'WIREFRAME', 'SOLID'}:
-                        space.shading.type = 'MATERIAL'
 
     def assign_image_in_uv_editor(self, context, uv_checker_map, addon_prefs):
         screen = context.screen
@@ -180,9 +185,15 @@ class CheckerMaterial(bpy.types.Operator):
         context.object.active_material.use_fake_user = True
 
     def execute(self, context):
-        if not context.selected_objects:
-            self.report({'WARNING'}, 'No Objects Selected')
+        selected_meshes = [ob for ob in context.selected_objects if ob.type == 'MESH']
+        # Si aucun objet mesh n'est sélectionné, cibler tous les objets mesh visibles dans le viewport
+        if not selected_meshes:
+            selected_meshes = [ob for ob in context.visible_objects if ob.type == 'MESH']
+
+        if not selected_meshes:
+            self.report({'WARNING'}, 'No visible mesh objects in viewport')
             return {'CANCELLED'}
+
         addon_prefs = get_addon_preferences()
         uv_checker_map = self.get_uv_checker_map(context)
         if uv_checker_map is None:
@@ -190,15 +201,22 @@ class CheckerMaterial(bpy.types.Operator):
 
         view_layer = context.view_layer
         act_ob = view_layer.objects.active
-        selected_objectes = [ob for ob in context.selected_objects if ob.type == 'MESH']
+        selected_objects = selected_meshes
 
-        if selected_objectes:
-            view_layer.objects.active = selected_objectes[0]
+        if selected_objects:
+            initial_selected = list(context.selected_objects)
+            initial_mode = act_ob.mode if act_ob else 'OBJECT'
 
-            initial_mode = context.active_object.mode
-            if initial_mode != 'EDIT':
-                bpy.ops.object.mode_set(mode='EDIT')
-            for ob in selected_objectes:
+            # Sélectionner temporairement tous les objets cibles pour que mode_set(mode='EDIT') les ouvre tous
+            if initial_mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            for ob in bpy.data.objects:
+                ob.select_set(ob in selected_objects)
+
+            view_layer.objects.active = selected_objects[0]
+            bpy.ops.object.mode_set(mode='EDIT')
+
+            for ob in selected_objects:
                 view_layer.objects.active = ob
                 me = ob.data
                 bm = bmesh.from_edit_mesh(me)
@@ -207,31 +225,17 @@ class CheckerMaterial(bpy.types.Operator):
 
                 self.backup_active_material(context, ob, bm, multiple_materials)
                 self.assign_checker_material(context, ob, bm, uv_checker_map, multiple_materials)
-                
-            bpy.ops.object.mode_set(mode=initial_mode)
+
+            bpy.ops.object.mode_set(mode='OBJECT')
+            for ob in bpy.data.objects:
+                ob.select_set(ob in initial_selected)
             view_layer.objects.active = act_ob
-            
-            tiling = max(0.01, float(context.scene.pulsar_uv.checker_tiling))
-            for mat in bpy.data.materials:
-                if not mat.name.startswith("uv_checker_material") or not mat.use_nodes:
-                    continue
-                nt = mat.node_tree
-                tex_node = next((n for n in nt.nodes if n.type == 'TEX_IMAGE'), None)
-                if not tex_node:
-                    continue
-                map_node = next((n for n in nt.nodes if n.type == 'MAPPING'), None)
-                if not map_node:
-                    coord_node = nt.nodes.new("ShaderNodeTexCoord")
-                    coord_node.location = (tex_node.location.x - 450, tex_node.location.y)
-                    map_node = nt.nodes.new("ShaderNodeMapping")
-                    map_node.location = (tex_node.location.x - 250, tex_node.location.y)
-                    nt.links.new(coord_node.outputs["UV"], map_node.inputs["Vector"])
-                    nt.links.new(map_node.outputs["Vector"], tex_node.inputs["Vector"])
-                map_node.inputs["Scale"].default_value = (tiling, tiling, 1.0)
+            if act_ob and initial_mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode=initial_mode)
             
         space = context.space_data
         region = next((r for r in context.area.regions if r.type == 'WINDOW'), None) if context.area else None
-        if space and space.type == 'IMAGE_EDITOR' and region:
+        if space and space.type == 'IMAGE_EDITOR' and region and bpy.ops.image.view_zoom_border.poll():
             v2d = region.view2d
             x1, y1 = v2d.region_to_view(0, 0)
             x2, y2 = v2d.region_to_view(region.width, region.height)
@@ -244,7 +248,6 @@ class CheckerMaterial(bpy.types.Operator):
                 wait_for_input=False,
                 zoom_out=False,
             )
-            # Restaurer le cadrage exact en coordonnées UV
             cur_x1, cur_y1 = v2d.region_to_view(0, 0)
             cur_x2, cur_y2 = v2d.region_to_view(region.width, region.height)
             if (cur_x2 - cur_x1) > 1e-6 and (cur_y2 - cur_y1) > 1e-6:
@@ -257,7 +260,7 @@ class CheckerMaterial(bpy.types.Operator):
         else:
             self.assign_image_in_uv_editor(context, uv_checker_map, addon_prefs)
         
-        # Sauvegarder l'état initial du Viewport 3D avant d'activer le checker
+        # Activer l'affichage Texture en mode Solid (sans basculer en Material Preview)
         for area in context.screen.areas:
             if area.type == 'VIEW_3D':
                 for space in area.spaces:
@@ -265,7 +268,8 @@ class CheckerMaterial(bpy.types.Operator):
                         if "_pulsar_prev_shading_type" not in context.scene:
                             context.scene["_pulsar_prev_shading_type"] = space.shading.type
                             context.scene["_pulsar_prev_color_type"] = space.shading.color_type
-                        space.shading.type = 'SOLID'
+                        if space.shading.type != 'SOLID':
+                            space.shading.type = 'SOLID'
                         space.shading.color_type = 'TEXTURE'
 
         return {'FINISHED'}

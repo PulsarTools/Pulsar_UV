@@ -3,78 +3,104 @@ import bpy
 from ..functions import get_addon_preferences
 from ..register import icons_collections
 
-# EnumProperty
-# [(identifier, name, description, icon, number),..]
+# EnumProperty: [(identifier, name, description), ...]
 uv_editor_items = [
-    ("uv.pulsar_align_uv", "Align UV", ""),
+    # --- Tools & Unwrap ---
+    ("uv.pulsar_smart_uv_plus", "Smart UV+", ""),
+    ("uv.pulsar_unfold", "Unwrap Selected", ""),
+    ("uv.pulsar_normalize", "Normalize / Fit to Bounds", ""),
+    ("uv.pulsar_seams_sharp_from_uv_islands", "Seams from UV Islands", ""),
     ("uv.pulsar_clear_all_seams", "Clear All Seams", ""),
+    ("uv.pulsar_check_uv_integrity", "Check UV Integrity", ""),
+
+    # --- Pack ---
+    ("uv.pulsar_udim_packing", "Pack UVs", ""),
+
+    # --- Tweak ---
+    ("uv.pulsar_straighten", "Straighten UVs", ""),
+    ("uv.pulsar_straighten_island", "Straighten Island", ""),
     ("uv.pulsar_distribute", "Distribute", ""),
-    ("uv.pulsar_find_udim_crossing", "Find UDIMs crossing", ""),
-    ("uv.pulsar_fit_to_bounds", "Fit to Bounds", ""),
-    ("uv.pulsar_invert_selection", "Invert Selection", ""),
-    ("uv.pulsar_match_islands", "Match Islands", ""),
+    ("uv.pulsar_split_faces_move", "Split Faces", ""),
+    ("pulsar.uv_cutter", "UV Cutter", ""),
+    ("pulsar.uv_stitcher", "UV Stitcher", ""),
+
+    # --- Transform & Align ---
+    ("uv.pulsar_align_uv", "Align UV", ""),
     ("uv.pulsar_orient_islands", "Orient Islands", ""),
     ("uv.pulsar_orient_to_edge", "Orient to Edge", ""),
     ("uv.pulsar_randomize_islands", "Randomize Islands", ""),
-    ("uv.pulsar_remove_all_checker_materials", "Remove All Checker Materials", ""),
+
+    # --- Stack ---
+    ("uv.pulsar_stack_islands", "Stack Islands", ""),
+    ("uv.pulsar_stack_similar_islands", "Stack Similar Islands", ""),
+    ("uv.pulsar_unstack_islands", "Unstack Islands", ""),
+    ("uv.pulsar_restack_islands", "Restack Islands", ""),
+    ("uv.pulsar_match_islands", "Match Islands", ""),
+
+    # --- Select ---
+    ("uv.pulsar_invert_selection", "Invert Selection", ""),
     ("uv.pulsar_select_island_border", "Select Island Border", ""),
     ("uv.pulsar_select_similar_islands", "Select Similar Islands", ""),
     ("uv.pulsar_select_flipped_islands", "Select Flipped Islands", ""),
-    ("uv.pulsar_sharp_edges_from_uv_islands", "Sharp Edges From UV Islands", ""),
-    ("uv.pulsar_split_faces_move", "Split Faces", ""),
-    ("uv.pulsar_stack_islands", "Stack Islands", ""),
-    ("uv.pulsar_stack_similar_islands", "Stack Similar Islands", ""),
-    ("uv.pulsar_straighten_island", "Straighten Island", ""),
-    ("uv.pulsar_straighten", "Straighten UVs", ""),
-    ("uv.pulsar_toggle_material", "Toggle Material", ""),
+
+    # --- Checker & Shading ---
+    ("uv.pulsar_toggle_material", "Toggle Checker Material", ""),
     ("uv.pulsar_toggle_color_mode", "Toggle Color Mode", ""),
-    ("uv.pulsar_unstack_islands", "Unstack Islands", ""),
-    ("uv.pulsar_unstack_overlapped_uvs", "Unstack Overlapped UVs", ""),
-    ("uv.pulsar_unwrap_selected", "Unwrap Selected", ""),
-    ("uv.pulsar_center_cursor_and_frame_all", "Center Cursor and View All", ""),
-    ("uv.pulsar_udim_packing", "Pack UVs", ""),
-    ("uv.pulsar_clear_all_pins", "Clear All Pins", ""),
+    ("uv.pulsar_remove_all_checker_materials", "Remove All Checker Materials", ""),
+
+    # --- Native & Special ---
     ("PIN", "Pin", ""),
     ("UNPIN", "Unpin", ""),
     ("MARK_SEAM", "Mark Seam", ""),
     ("CLEAR_SEAM", "Clear Seam", ""),
-    ("CUSTOM_OP", "Custom operator", ""),
-    ("DISABLE", "Disable", ""),
+    ("CUSTOM_OP", "Custom Operator", ""),
+    ("DISABLE", "-Disable Slot-", ""),
 ]
 
 view3d_items = [
-    ("uv.pulsar_clear_all_seams", "Clear All Seams", ""),
-    ("uv.pulsar_remove_all_checker_materials", "Remove All Checker Materials", ""),
-    ("uv.pulsar_sharp_edges_from_uv_islands", "Sharp Edges From UV Islands", ""),
-    ("uv.pulsar_toggle_material", "Toggle Material", ""),
-    ("uv.pulsar_toggle_color_mode", "Toggle Color Mode", ""),
-    ("uv.pulsar_border_seam", "Border Seam", ""),
-    ("uv.pulsar_mirror_seam", "Mirror Seam", ""),
+    # --- Tools & Unwrap ---
     ("uv.unwrap", "Unwrap", ""),
+    ("uv.pulsar_smart_uv_plus", "Smart UV+", ""),
+    ("uv.pulsar_seams_sharp_from_uv_islands", "Seams from UV Islands", ""),
+    ("uv.pulsar_clear_all_seams", "Clear All Seams", ""),
+    ("uv.pulsar_check_uv_integrity", "Check UV Integrity", ""),
+
+    # --- Tweak ---
+    ("pulsar.uv_cutter", "UV Cutter", ""),
+    ("pulsar.uv_stitcher", "UV Stitcher", ""),
+
+    # --- Transform & Select ---
+    ("uv.pulsar_align_uv", "Align UVs", ""),
+    ("uv.pulsar_invert_selection", "Invert Selection", ""),
+
+    # --- Checker & Shading ---
+    ("uv.pulsar_toggle_material", "Toggle Checker Material", ""),
+    ("uv.pulsar_toggle_color_mode", "Toggle Color Mode", ""),
+    ("uv.pulsar_remove_all_checker_materials", "Remove All Checker Materials", ""),
+
+    # --- Native & Special ---
     ("MARK_SEAM", "Mark Seam", ""),
     ("CLEAR_SEAM", "Clear Seam", ""),
-    ("UV_MENU", "UV menu", ""),
-    ("CUSTOM_OP", "Custom operator", ""),
-    ("DISABLE", "Disable", ""),
+    ("UV_MENU", "UV Menu", ""),
+    ("CUSTOM_OP", "Custom Operator", ""),
+    ("DISABLE", "-Disable Slot-", ""),
 ]
 
 
 def get_operator_name(context, custom_op):
-    custom_op = custom_op.split(".")
-    if 3 < len(custom_op):
-        if hasattr(bpy.ops, custom_op[2]):
-            op_category = getattr(bpy.ops, custom_op[2])
-            op_id_end_line = custom_op[3].find("(")
-            op_id = custom_op[3][:op_id_end_line]
-            op = getattr(op_category, op_id)
-            return op.get_rna_type().name
+    parts = custom_op.split(".")
+    if len(parts) > 3 and hasattr(bpy.ops, parts[2]):
+        op_category = getattr(bpy.ops, parts[2])
+        op_id_end_line = parts[3].find("(")
+        op_id = parts[3][:op_id_end_line] if op_id_end_line != -1 else parts[3]
+        if hasattr(op_category, op_id):
+            return getattr(op_category, op_id).get_rna_type().name
     return "Unknown Operator"
 
 
 def get_icons_set(context, pie_menu=False):
     addon_prefs = get_addon_preferences()
-    if addon_prefs.icon_style == 'LIGHT' or pie_menu:
-        icons_coll = icons_collections["light"]
-    else:
-        icons_coll = icons_collections["dark"]
-    return icons_coll
+    icon_style = addon_prefs.icon_style if addon_prefs else 'LIGHT'
+    if icon_style == 'LIGHT' or pie_menu:
+        return icons_collections.get("light") or icons_collections.get("dark")
+    return icons_collections.get("dark") or icons_collections.get("light")

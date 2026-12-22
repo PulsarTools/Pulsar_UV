@@ -5,8 +5,8 @@ from bpy.types import Operator
 from bpy.props import FloatProperty, BoolProperty, EnumProperty
 
 
-class FitToBounds(Operator):
-    bl_idname = "uv.pulsar_fit_to_bounds"
+class Normalize(Operator):
+    bl_idname = "uv.pulsar_normalize"
     bl_label = "Normalize"
     bl_description = "Normalize selected UV islands to fit the active UV tile (0-1 or UDIM)"
     bl_options = {'REGISTER', 'UNDO'}

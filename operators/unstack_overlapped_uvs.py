@@ -1,24 +1,23 @@
 from collections import defaultdict
+import math
 
 import bmesh
 from bpy.types import Operator
 from bpy.props import IntProperty, EnumProperty, BoolProperty
 
-from ..utils.uv_utils import (
-    get_bbox,
-    calc_bbox_center,
-)
-
 from ..functions import get_addon_preferences
 from ..utils.uv_utils import (
     get_bbox,
     calc_bbox_center,
+    refresh_all_active_uv_overlays,
+    get_island_backup_uvs,
 )
+
 
 class UnstackOverlappedUvs(Operator):
     bl_idname = "uv.pulsar_unstack_overlapped_uvs"
-    bl_label = "Unstack Overlapped UVs"
-    bl_description = "Transfer overlapped UVs to another UDIM, keeping non-flipped islands in 0-1 space"
+    bl_label = "Unstack Similar"
+    bl_description = "Transfer overlapped UVs to another UDIM, or restore their pre-stack scale and position"
     bl_options = {'REGISTER', 'UNDO'}
 
     distance: IntProperty(
@@ -40,13 +39,28 @@ class UnstackOverlappedUvs(Operator):
         description="Prioritize keeping an unflipped island in the original 0-1 tile",
         default=True,
     )
+    restore_scale: BoolProperty(
+        name="Original Scale",
+        description="Restore each moved island's original UV scale before Stack Similar resized it",
+        default=True,
+    )
+    restore_position: BoolProperty(
+        name="Original Position",
+        description="Return overlapped islands to their exact original UV coordinates before stacking",
+        default=False,
+    )
 
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True
-        layout.prop(self, "distance")
-        layout.prop(self, "axis", expand=True)
-        layout.prop(self, "keep_non_flipped")
+        layout.prop(self, "restore_position")
+        layout.prop(self, "restore_scale")
+
+        col = layout.column(align=True)
+        col.enabled = not self.restore_position
+        col.prop(self, "distance")
+        col.prop(self, "axis", expand=True)
+        col.prop(self, "keep_non_flipped")
 
     @classmethod
     def poll(cls, context):
@@ -63,6 +77,17 @@ class UnstackOverlappedUvs(Operator):
                 uv2 = loops[(i + 1) % n][uv].uv
                 signed_area += (uv1.x * uv2.y) - (uv2.x * uv1.y)
         return signed_area < 0.0
+
+    def _compute_uv_area(self, uv_getter, island):
+        area = 0.0
+        for f in island:
+            loops = f.loops
+            n = len(loops)
+            for i in range(n):
+                u1, v1 = uv_getter(f, loops[i])
+                u2, v2 = uv_getter(f, loops[(i + 1) % n])
+                area += (u1 * v2) - (u2 * v1)
+        return abs(area) * 0.5
 
     def get_selected_uv_islands(self, bm, uv, uv_mode):
         """Sépare correctement les îlots UV sélectionnés même lorsqu'ils sont empilés."""
@@ -143,22 +168,28 @@ class UnstackOverlappedUvs(Operator):
         overlapped_islands = defaultdict(list)
         for bbox_center, group in all_islands.items():
             if len(group) > 1:
-                if self.keep_non_flipped:
-                    # Cherche en priorité une île non-flippée à conserver dans le 0-1
-                    keep_idx = next((i for i, item in enumerate(group) if not item[0]), len(group) - 1)
-                    group.pop(keep_idx)
+                if self.restore_position:
+                    # En mode Restore Position, on traite tous les îlots du groupe empilé
+                    for _, ob, face_indices in group:
+                        overlapped_islands[ob].append(face_indices)
                 else:
-                    group.pop()
+                    if self.keep_non_flipped:
+                        keep_idx = next((i for i, item in enumerate(group) if not item[0]), len(group) - 1)
+                        group.pop(keep_idx)
+                    else:
+                        group.pop()
 
-                for _, ob, face_indices in group:
-                    overlapped_islands[ob].extend(face_indices)
+                    for _, ob, face_indices in group:
+                        overlapped_islands[ob].append(face_indices)
 
         if not overlapped_islands:
             return {'FINISHED'}
 
+        restored_pos_count = 0
+
         for ob in context.objects_in_mode_unique_data:
-            face_indices = overlapped_islands.get(ob)
-            if not face_indices:
+            island_groups = overlapped_islands.get(ob)
+            if not island_groups:
                 continue
 
             me = ob.data
@@ -166,17 +197,68 @@ class UnstackOverlappedUvs(Operator):
             uv = bm.loops.layers.uv.verify()
             bm.faces.ensure_lookup_table()
 
-            for idx in face_indices:
-                for l in bm.faces[idx].loops:
-                    u, v = l[uv].uv
-                    if self.axis == "U":
-                        l[uv].uv = (u + self.distance, v)
-                    elif self.axis == "-U":
-                        l[uv].uv = (u - self.distance, v)
-                    elif self.axis == "V":
-                        l[uv].uv = (u, v + self.distance)
-                    elif self.axis == "-V":
-                        l[uv].uv = (u, v - self.distance)
+            for face_indices in island_groups:
+                island = [bm.faces[idx] for idx in face_indices]
+                backup = get_island_backup_uvs(ob.name, island)
+
+                # Mode 1 : Restauration de la position (et rotation) d'origine, avec ou sans l'échelle d'origine
+                if self.restore_position and backup is not None:
+                    if self.restore_scale:
+                        for f in island:
+                            for l in f.loops:
+                                l[uv].uv = backup[(f.index, l.vert.index)]
+                    else:
+                        # Partir des UVs d'origine (bonne position + bonne rotation) et appliquer la taille actuelle
+                        orig_area = self._compute_uv_area(lambda f, l: backup[(f.index, l.vert.index)], island)
+                        curr_area = self._compute_uv_area(lambda f, l: (l[uv].uv.x, l[uv].uv.y), island)
+                        scale_factor = math.sqrt(curr_area / orig_area) if (orig_area > 1e-10 and curr_area > 1e-10) else 1.0
+
+                        orig_us = [backup[(f.index, l.vert.index)][0] for f in island for l in f.loops]
+                        orig_vs = [backup[(f.index, l.vert.index)][1] for f in island for l in f.loops]
+                        orig_cx = (min(orig_us) + max(orig_us)) * 0.5
+                        orig_cy = (min(orig_vs) + max(orig_vs)) * 0.5
+
+                        for f in island:
+                            for l in f.loops:
+                                bu, bv = backup[(f.index, l.vert.index)]
+                                l[uv].uv = (
+                                    orig_cx + (bu - orig_cx) * scale_factor,
+                                    orig_cy + (bv - orig_cy) * scale_factor,
+                                )
+                    restored_pos_count += 1
+                    continue
+
+                # Option : Restaurer l'échelle d'origine avant de déplacer vers l'autre UDIM
+                if self.restore_scale and backup is not None:
+                    orig_area = self._compute_uv_area(lambda f, l: backup[(f.index, l.vert.index)], island)
+                    curr_area = self._compute_uv_area(lambda f, l: (l[uv].uv.x, l[uv].uv.y), island)
+                    if curr_area > 1e-10 and orig_area > 1e-10:
+                        scale_factor = math.sqrt(orig_area / curr_area)
+                        if abs(scale_factor - 1.0) > 1e-4:
+                            cx, cy = calc_bbox_center(get_bbox(uv, island))
+                            for f in island:
+                                for l in f.loops:
+                                    du = (l[uv].uv.x - cx) * scale_factor
+                                    dv = (l[uv].uv.y - cy) * scale_factor
+                                    l[uv].uv = (cx + du, cy + dv)
+
+                # Décalage vers la tuile UDIM voisine
+                for f in island:
+                    for l in f.loops:
+                        u, v = l[uv].uv
+                        if self.axis == "U":
+                            l[uv].uv = (u + self.distance, v)
+                        elif self.axis == "-U":
+                            l[uv].uv = (u - self.distance, v)
+                        elif self.axis == "V":
+                            l[uv].uv = (u, v + self.distance)
+                        elif self.axis == "-V":
+                            l[uv].uv = (u, v - self.distance)
 
             bmesh.update_edit_mesh(me)
+
+        if self.restore_position and restored_pos_count == 0:
+            self.report({'WARNING'}, "No saved original position found for overlapped islands; moved to UDIM instead")
+
+        refresh_all_active_uv_overlays(context)
         return {'FINISHED'}

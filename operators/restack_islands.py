@@ -4,8 +4,12 @@ import bmesh
 from bpy.types import Operator
 from bpy.props import EnumProperty, BoolProperty
 
-from ..utils.uv_utils import get_objects_seams, get_islands
-
+from ..utils.uv_utils import (
+    get_objects_seams,
+    get_islands,
+    get_bbox,
+    refresh_all_active_uv_overlays,
+)
 
 class RestackIslands(Operator):
     bl_idname = "uv.pulsar_restack_islands"
@@ -94,6 +98,7 @@ class RestackIslands(Operator):
         if restacked_count == 0:
             self.report({'INFO'}, "All islands already inside the 0-1 space. Cancelling operation.")
         else:
+            refresh_all_active_uv_overlays(context)
             self.report({'INFO'}, f"Done.")
 
         return {'FINISHED'}

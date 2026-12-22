@@ -1,13 +1,13 @@
 schema_version = "1.0.0"
 
 id = "pulsar_uv"
-version = "0.9.0"
+version = "1.0.0"
 name = "Pulsar UV"
 tagline = "A complete, all-in-one UV editing add-on for Blender"
 maintainer = "Pulsar Tools <antoine.morin-prevost@protonmail.com>"
 type = "add-on"
 
-website = "https://github.com/PulsarTools"
+website = "https://github.com/PulsarTools/Pulsar_UV"
 
 tags = ["UV", "Material"]
 
@@ -16,6 +16,17 @@ blender_version_max = "6.0.0"
 
 license = [
   "SPDX:GPL-3.0-or-later",
+]
+
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  "*.pyo",
+  ".git/",
+  ".github/",
+  ".vscode/",
+  "*.bat",
+  "*.zip",
 ]
 
 [permissions]

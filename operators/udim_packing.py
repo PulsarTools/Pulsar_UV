@@ -2,6 +2,8 @@ import math
 from math import floor
 import bpy
 import bmesh
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import random
 from bpy.types import Operator
 from bpy.props import (
@@ -10,47 +12,112 @@ from bpy.props import (
     IntProperty,
     EnumProperty
 )
+from .uv_clusters import CLUSTER_LAYER_NAME
+from .udim_manager import update_uv_editor_grid_tiles
+
+#UDIM
+def _tile_to_offset(tile_num):
+    idx = max(0, tile_num - 1)
+    return idx % 10, idx // 10
+
+def _rasterize_triangles(tris, res_u, res_v, min_u, min_v, scale):
+    """Rastérise une liste de triangles 2D [(p0, p1, p2), ...] dans un masque booléen NumPy (res_v, res_u)."""
+    mask = np.zeros((res_v, res_u), dtype=bool)
+    if not tris:
+        return mask
+
+    ys, xs = np.mgrid[0:res_v, 0:res_u]
+    px = xs.astype(np.float64) + 0.5
+    py = ys.astype(np.float64) + 0.5
+
+    for p0, p1, p2 in tris:
+        x0 = (p0[0] - min_u) * scale
+        y0 = (p0[1] - min_v) * scale
+        x1 = (p1[0] - min_u) * scale
+        y1 = (p1[1] - min_v) * scale
+        x2 = (p2[0] - min_u) * scale
+        y2 = (p2[1] - min_v) * scale
+
+        bx0 = max(0, int(math.floor(min(x0, x1, x2))))
+        bx1 = min(res_u, int(math.ceil(max(x0, x1, x2))) + 1)
+        by0 = max(0, int(math.floor(min(y0, y1, y2))))
+        by1 = min(res_v, int(math.ceil(max(y0, y1, y2))) + 1)
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+
+        sub_x = px[by0:by1, bx0:bx1]
+        sub_y = py[by0:by1, bx0:bx1]
+
+        e0 = (x1 - x0) * (sub_y - y0) - (y1 - y0) * (sub_x - x0)
+        e1 = (x2 - x1) * (sub_y - y1) - (y2 - y1) * (sub_x - x1)
+        e2 = (x0 - x2) * (sub_y - y2) - (y0 - y2) * (sub_x - x2)
+
+        inside = ((e0 >= -1e-6) & (e1 >= -1e-6) & (e2 >= -1e-6)) | (
+            (e0 <= 1e-6) & (e1 <= 1e-6) & (e2 <= 1e-6)
+        )
+        mask[by0:by1, bx0:bx1] |= inside
+
+    return mask
 
 
-def _snapshot_uv_state(context):
-    """Sauvegarde en mémoire les coordonnées UV de toutes les faces des objets édités."""
-    snapshot = {}
-    for ob in context.objects_in_mode_unique_data:
-        if ob.type != 'MESH':
-            continue
-        bm = bmesh.from_edit_mesh(ob.data)
-        uv = bm.loops.layers.uv.active
-        if not uv:
-            continue
-        snapshot[ob.name] = [
-            (f.index, [l[uv].uv.copy() for l in f.loops])
-            for f in bm.faces
-        ]
-    return snapshot
+def _dilate_mask_fast(mask, pad_px):
+    """Dilatation morphologique rapide via FFT 2D (complexité constante quelle que soit la taille de pad_px)."""
+    if pad_px <= 0:
+        return mask
+    h, w = mask.shape
+    ky, kx = np.ogrid[-pad_px:pad_px + 1, -pad_px:pad_px + 1]
+    selem = ((kx * kx + ky * ky) <= ((pad_px + 0.35) ** 2)).astype(np.float64)
+    fh = h + 2 * pad_px
+    fw = w + 2 * pad_px
+    a = np.zeros((fh, fw), dtype=np.float64)
+    b = np.zeros((fh, fw), dtype=np.float64)
+    a[:h, :w] = mask.astype(np.float64)
+    b[:selem.shape[0], :selem.shape[1]] = selem
+    conv = np.fft.irfft2(np.fft.rfft2(a) * np.fft.rfft2(b), s=(fh, fw))
+    return conv[pad_px:pad_px + h, pad_px:pad_px + w] > 0.25
 
+def _find_valid_positions_fft(canvas_fft, grid_h, grid_w, mask):
+    """Calcule en une seule FFT 2D toutes les positions (gy, gx) sans collision sur la grille."""
+    mh, mw = mask.shape
+    vh = grid_h - mh + 1
+    vw = grid_w - mw + 1
+    if vh <= 0 or vw <= 0:
+        return np.zeros((0, 0), dtype=bool)
 
-def _restore_uv_state(context, snapshot):
-    """Restaure un état UV sauvegardé en mémoire."""
-    for ob in context.objects_in_mode_unique_data:
-        if ob.type != 'MESH' or ob.name not in snapshot:
-            continue
-        me = ob.data
-        bm = bmesh.from_edit_mesh(me)
-        bm.faces.ensure_lookup_table()
-        uv = bm.loops.layers.uv.active
-        if not uv:
-            continue
-        for f_idx, loop_uvs in snapshot[ob.name]:
-            if f_idx < len(bm.faces):
-                for l, saved_uv in zip(bm.faces[f_idx].loops, loop_uvs):
-                    l[uv].uv = saved_uv.copy()
-        bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
+    mask_f = np.zeros((grid_h, grid_w), dtype=np.float64)
+    # Inverser le masque pour la corrélation croisée via FFT
+    mask_f[:mh, :mw] = mask[::-1, ::-1].astype(np.float64)
+    corr = np.fft.irfft2(canvas_fft * np.fft.rfft2(mask_f), s=(grid_h, grid_w))
+    # Les indices valides commencent à (mh - 1, mw - 1)
+    overlap = corr[mh - 1:mh - 1 + vh, mw - 1:mw - 1 + vw]
+    return overlap < 0.25
+
+def _compute_best_orthogonal_angle(tris, center):
+    """Trouve l'angle exact (entre -45° et +45°) qui minimise l'aire de la bounding box (redresse les îles inclinées)."""
+    if not tris:
+        return 0.0
+    pts = np.array([p for t in tris for p in t], dtype=np.float64)
+    cx, cy = center
+    dx = pts[:, 0] - cx
+    dy = pts[:, 1] - cy
+
+    # Balayage vectorisé de -45° à +45° par pas de 0.5° (180 angles calculés d'un coup en NumPy)
+    cand_angles = np.deg2rad(np.linspace(-45.0, 45.0, 181))
+    cos_a = np.cos(cand_angles)[:, None]
+    sin_a = np.sin(cand_angles)[:, None]
+
+    rx = dx[None, :] * cos_a - dy[None, :] * sin_a
+    ry = dx[None, :] * sin_a + dy[None, :] * cos_a
+    areas = (rx.max(axis=1) - rx.min(axis=1)) * (ry.max(axis=1) - ry.min(axis=1))
+
+    best_idx = int(np.argmin(areas))
+    return float(cand_angles[best_idx])
 
 
 class UdimPacking(Operator):
     bl_idname = "uv.pulsar_udim_packing"
     bl_label = "Pack UVs"
-    bl_description = "Pack islands based on 2d cursor position with pixel padding"
+    bl_description = "Pack UV islands deterministically with strict UV Cluster locking and pixel padding"
     bl_options = {'REGISTER', 'UNDO'}
 
     shape_method: EnumProperty(
@@ -58,20 +125,20 @@ class UdimPacking(Operator):
         items=[
             ("CONVEX", "Convex", "Fast packing using convex hull"),
             ("AABB", "AABB", "Fastest packing using bounding boxes"),
-            ("CONCAVE", "Concave", "Slower packing using exact geometry"),
+            ("CONCAVE", "Concave", "Exact concave shape packing"),
         ],
         default="CONCAVE"
     )
     iterations: IntProperty(
         name="Iterations",
-        description="Number of packing attempts with different island orientations to maximize UV space usage",
+        description="Number of rotation/placement search passes to maximize UV space usage",
         default=6,
         min=1,
         max=64,
     )
     use_seed: BoolProperty(
         name="Use Random Seed",
-        description="Randomize the UV layout before packing to find better solutions",
+        description="Randomize island order/rotation search with a seed",
         default=False,
     )
     seed: IntProperty(
@@ -91,7 +158,7 @@ class UdimPacking(Operator):
         items=[
             ("ADD", "Add", "Fast single-pass margin"),
             ("SCALED", "Scaled", "Use scale of existing UVs to multiply margin"),
-            ("FRACTION", "Fraction", "Specify a precise fraction of final UV output (slower)"),
+            ("FRACTION", "Fraction", "Specify a precise fraction of final UV output"),
         ],
         default="ADD"
     )
@@ -104,45 +171,53 @@ class UdimPacking(Operator):
     )
     pin: BoolProperty(
         name="Pin",
-        description="Lock Pinned Islands, Constrain islands containing any pinned UV's",
+        description="Lock Pinned Islands",
         default=False,
     )
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'EDIT_MESH'
+        if context.mode == 'EDIT_MESH':
+            return True
+        if context.mode == 'OBJECT':
+            scene = context.scene
+            props = getattr(scene, "pulsar_uv", None)
+            udim_groups = getattr(scene, "pulsar_udim_groups", [])
+            if props and getattr(props, "pack_by_udims", False) and len(udim_groups) > 0:
+                return True
+            return any(obj.type == 'MESH' for obj in context.selected_objects)
+        return False
+
+    def _is_face_uv_selected(self, f, use_sync, uv_mode):
+        if not f.select:
+            return False
+        if use_sync:
+            return f.select
+        if uv_mode == 'VERTEX':
+            return any(l.uv_select_vert for l in f.loops)
+        if uv_mode == 'EDGE':
+            return any(l.uv_select_edge for l in f.loops)
+        if uv_mode == 'FACE':
+            return f.uv_select or all(l.uv_select_vert for l in f.loops)
+        return f.uv_select or any(l.uv_select_vert or l.uv_select_edge for l in f.loops)
 
     def get_selected_uv_islands_data(self, context):
-        """Récupère toutes les îles UV sélectionnées avec leur bbox et signature géométrique."""
+        """Récupère toutes les îles UV sélectionnées avec leur bbox, aire 3D/UV et triangles."""
         uv_mode = context.scene.tool_settings.uv_select_mode
         use_sync = context.scene.tool_settings.use_uv_select_sync
         all_islands = []
 
         for ob in context.objects_in_mode_unique_data:
+            if ob.type != 'MESH':
+                continue
             me = ob.data
             bm = bmesh.from_edit_mesh(me)
             uv = bm.loops.layers.uv.verify()
+            pin_layer = bm.loops.layers.bool.get(".pin_uv")
 
-            seed_faces = set()
-            for f in bm.faces:
-                if not f.select:
-                    continue
-                if use_sync:
-                    seed_faces.add(f)
-                elif uv_mode == 'VERTEX':
-                    if any(l.uv_select_vert for l in f.loops):
-                        seed_faces.add(f)
-                elif uv_mode == 'EDGE':
-                    if any(l.uv_select_edge for l in f.loops):
-                        seed_faces.add(f)
-                elif uv_mode == 'FACE':
-                    if f.uv_select or all(l.uv_select_vert for l in f.loops):
-                        seed_faces.add(f)
-                else:
-                    if f.uv_select or any(l.uv_select_vert or l.uv_select_edge for l in f.loops):
-                        seed_faces.add(f)
-
+            seed_faces = {f for f in bm.faces if self._is_face_uv_selected(f, use_sync, uv_mode)}
             visited = set()
+
             for seed in seed_faces:
                 if seed in visited:
                     continue
@@ -172,10 +247,16 @@ class UdimPacking(Operator):
                 v_vals = []
                 unique_uvs = set()
                 uv_area = 0.0
+                area_3d = 0.0
+                is_pinned = False
+                triangles = []
 
                 for f in island:
+                    area_3d += f.calc_area()
                     loops = f.loops
                     n = len(loops)
+                    if pin_layer is not None and any(l[pin_layer] for l in loops):
+                        is_pinned = True
                     for i in range(n):
                         u1, v1 = loops[i][uv].uv
                         u2, v2 = loops[(i + 1) % n][uv].uv
@@ -183,33 +264,31 @@ class UdimPacking(Operator):
                         v_vals.append(v1)
                         unique_uvs.add((round(u1, 4), round(v1, 4)))
                         uv_area += (u1 * v2 - u2 * v1)
+                    if n >= 3:
+                        p0 = (loops[0][uv].uv.x, loops[0][uv].uv.y)
+                        for i in range(1, n - 1):
+                            p1 = (loops[i][uv].uv.x, loops[i][uv].uv.y)
+                            p2 = (loops[i + 1][uv].uv.x, loops[i + 1][uv].uv.y)
+                            triangles.append((p0, p1, p2))
 
                 if not u_vals:
                     continue
 
                 min_u, max_u = min(u_vals), max(u_vals)
                 min_v, max_v = min(v_vals), max(v_vals)
-                bbox = (min_u, min_v, max_u, max_v)
-                bbox_area = (max_u - min_u) * (max_v - min_v)
                 abs_uv_area = abs(uv_area) * 0.5
                 vert_degrees = tuple(sorted(len(f.loops) for f in island))
-
-                triangles = []
-                for f in island:
-                    loops = f.loops
-                    if len(loops) >= 3:
-                        p0 = loops[0][uv].uv.copy()
-                        for i in range(1, len(loops) - 1):
-                            p1 = loops[i][uv].uv.copy()
-                            p2 = loops[i + 1][uv].uv.copy()
-                            triangles.append((p0, p1, p2))
+                td = math.sqrt(abs_uv_area / area_3d) if area_3d > 1e-9 else 0.0
 
                 all_islands.append({
                     "ob": ob,
                     "face_indices": [f.index for f in island],
-                    "bbox": bbox,
-                    "area": bbox_area,
+                    "bbox": (min_u, min_v, max_u, max_v),
+                    "area": (max_u - min_u) * (max_v - min_v),
                     "uv_area": abs_uv_area,
+                    "area_3d": area_3d,
+                    "td": td,
+                    "is_pinned": is_pinned,
                     "topo_sig": (len(island), vert_degrees, len(unique_uvs)),
                     "uv_points": sorted(unique_uvs),
                     "triangles": triangles,
@@ -219,7 +298,7 @@ class UdimPacking(Operator):
 
     def _segments_intersect(self, a1, a2, b1, b2):
         def ccw(p1, p2, p3):
-            return (p3.y - p1.y) * (p2.x - p1.x) - (p2.y - p1.y) * (p3.x - p1.x)
+            return (p3[1] - p1[1]) * (p2[0] - p1[0]) - (p2[1] - p1[1]) * (p3[0] - p1[0])
         d1 = ccw(a1, a2, b1)
         d2 = ccw(a1, a2, b2)
         d3 = ccw(b1, b2, a1)
@@ -229,19 +308,17 @@ class UdimPacking(Operator):
         )
 
     def _point_in_tri(self, pt, t0, t1, t2):
-        denom = (t1.y - t2.y) * (t0.x - t2.x) + (t2.x - t1.x) * (t0.y - t2.y)
+        denom = (t1[1] - t2[1]) * (t0[0] - t2[0]) + (t2[0] - t1[0]) * (t0[1] - t2[1])
         if abs(denom) < 1e-12:
             return False
-        w0 = ((t1.y - t2.y) * (pt.x - t2.x) + (t2.x - t1.x) * (pt.y - t2.y)) / denom
-        w1 = ((t2.y - t0.y) * (pt.x - t2.x) + (t0.x - t2.x) * (pt.y - t2.y)) / denom
+        w0 = ((t1[1] - t2[1]) * (pt[0] - t2[0]) + (t2[0] - t1[0]) * (pt[1] - t2[1])) / denom
+        w1 = ((t2[1] - t0[1]) * (pt[0] - t2[0]) + (t0[0] - t2[0]) * (pt[1] - t2[1])) / denom
         w2 = 1.0 - w0 - w1
         return (w0 > 1e-5) and (w1 > 1e-5) and (w2 > 1e-5)
 
     def islands_actually_overlap(self, isl_a, isl_b):
-        """Vérifie si les polygones UV de deux îles se chevauchent réellement."""
         a_min_u, a_min_v, a_max_u, a_max_v = isl_a["bbox"]
         b_min_u, b_min_v, b_max_u, b_max_v = isl_b["bbox"]
-
         if (
             a_max_u <= b_min_u + 1e-5
             or a_min_u >= b_max_u - 1e-5
@@ -250,76 +327,43 @@ class UdimPacking(Operator):
         ):
             return False
 
-        tris_a = isl_a["triangles"]
-        tris_b = isl_b["triangles"]
-
-        for ta0, ta1, ta2 in tris_a:
-            ta_min_u = min(ta0.x, ta1.x, ta2.x)
-            ta_max_u = max(ta0.x, ta1.x, ta2.x)
-            ta_min_v = min(ta0.y, ta1.y, ta2.y)
-            ta_max_v = max(ta0.y, ta1.y, ta2.y)
-
-            for tb0, tb1, tb2 in tris_b:
-                if (
-                    ta_max_u <= min(tb0.x, tb1.x, tb2.x) + 1e-5
-                    or ta_min_u >= max(tb0.x, tb1.x, tb2.x) - 1e-5
-                    or ta_max_v <= min(tb0.y, tb1.y, tb2.y) + 1e-5
-                    or ta_min_v >= max(tb0.y, tb1.y, tb2.y) - 1e-5
-                ):
-                    continue
-
+        for ta0, ta1, ta2 in isl_a["triangles"]:
+            for tb0, tb1, tb2 in isl_b["triangles"]:
                 if (
                     self._point_in_tri(ta0, tb0, tb1, tb2)
                     or self._point_in_tri(ta1, tb0, tb1, tb2)
                     or self._point_in_tri(ta2, tb0, tb1, tb2)
-                ):
-                    return True
-
-                if (
-                    self._point_in_tri(tb0, ta0, ta1, ta2)
+                    or self._point_in_tri(tb0, ta0, ta1, ta2)
                     or self._point_in_tri(tb1, ta0, ta1, ta2)
                     or self._point_in_tri(tb2, ta0, ta1, ta2)
                 ):
                     return True
-
-                edges_a = ((ta0, ta1), (ta1, ta2), (ta2, ta0))
-                edges_b = ((tb0, tb1), (tb1, tb2), (tb2, tb0))
-                for ea0, ea1 in edges_a:
-                    for eb0, eb1 in edges_b:
+                for ea0, ea1 in ((ta0, ta1), (ta1, ta2), (ta2, ta0)):
+                    for eb0, eb1 in ((tb0, tb1), (tb1, tb2), (tb2, tb0)):
                         if self._segments_intersect(ea0, ea1, eb0, eb1):
                             return True
-
         return False
 
     def are_islands_identical_and_stacked(self, isl_a, isl_b, tol=0.005):
-        """Vérifie si deux îles ont la même topologie/forme UV ET sont empilées au même endroit."""
         if isl_a["topo_sig"] != isl_b["topo_sig"]:
             return False
-
         for ca, cb in zip(isl_a["bbox"], isl_b["bbox"]):
             if abs(ca - cb) > tol:
                 return False
-
         max_area = max(isl_a["uv_area"], isl_b["uv_area"], 1e-7)
         if abs(isl_a["uv_area"] - isl_b["uv_area"]) / max_area > 0.02:
             return False
-
         pts_a = isl_a["uv_points"]
-        pts_b = isl_b["uv_points"]
         tol_sq = tol * tol
-
-        for pb_u, pb_v in pts_b:
+        for pb_u, pb_v in isl_b["uv_points"]:
             if not any((pa_u - pb_u) ** 2 + (pa_v - pb_v) ** 2 <= tol_sq for pa_u, pa_v in pts_a):
                 return False
-
         return True
 
     def group_islands(self, islands, identical_only=False):
-        """Regroupe les îles empilées (soit toutes les superpositions, soit uniquement les identiques)."""
         n = len(islands)
         visited = [False] * n
         groups = []
-
         for i in range(n):
             if visited[i]:
                 continue
@@ -331,755 +375,527 @@ class UdimPacking(Operator):
                 for j in range(n):
                     if visited[j]:
                         continue
-                    if identical_only:
-                        match = self.are_islands_identical_and_stacked(islands[curr], islands[j])
-                    else:
-                        match = self.islands_actually_overlap(islands[curr], islands[j])
+                    match = (
+                        self.are_islands_identical_and_stacked(islands[curr], islands[j])
+                        if identical_only
+                        else self.islands_actually_overlap(islands[curr], islands[j])
+                    )
                     if match:
                         visited[j] = True
                         group.append(j)
                         stack.append(j)
-
-            group.sort(key=lambda idx: islands[idx]["area"], reverse=True)
             groups.append([islands[idx] for idx in group])
-
         return groups
 
-    def pre_scale_uvs_to_unit_area(self, context):
-        uv_mode = context.scene.tool_settings.uv_select_mode
-        use_sync = context.scene.tool_settings.use_uv_select_sync
-
-        total_area = 0.0
-        selected_loops = []
-
-        for ob in context.objects_in_mode_unique_data:
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-            uv = bm.loops.layers.uv.verify()
-
-            for f in bm.faces:
-                if not f.select:
-                    continue
-                if use_sync:
-                    is_f_sel = f.select
-                elif uv_mode == 'VERTEX':
-                    is_f_sel = any(l.uv_select_vert for l in f.loops)
-                elif uv_mode == 'EDGE':
-                    is_f_sel = any(l.uv_select_edge for l in f.loops)
-                elif uv_mode == 'FACE':
-                    is_f_sel = f.uv_select or all(l.uv_select_vert for l in f.loops)
-                else:
-                    is_f_sel = f.uv_select or any(l.uv_select_vert or l.uv_select_edge for l in f.loops)
-
-                if is_f_sel and len(f.loops) >= 3:
-                    area = 0.0
-                    for i in range(len(f.loops)):
-                        u1, v1 = f.loops[i][uv].uv
-                        u2, v2 = f.loops[(i + 1) % len(f.loops)][uv].uv
-                        area += (u1 * v2 - u2 * v1)
-                    total_area += abs(area) * 0.5
-                    for l in f.loops:
-                        selected_loops.append(l[uv])
-
-        if total_area > 0.000001 and selected_loops:
-            factor = (0.80 / total_area) ** 0.5
-            if abs(1.0 - factor) > 0.05:
-                for l_uv in selected_loops:
-                    l_uv.uv *= factor
-                for ob in context.objects_in_mode_unique_data:
-                    bmesh.update_edit_mesh(ob.data)
-
-    def _is_face_uv_selected(self, f, use_sync, uv_mode):
-        if not f.select:
-            return False
-        if use_sync:
-            return f.select
-        if uv_mode == 'VERTEX':
-            return any(l.uv_select_vert for l in f.loops)
-        if uv_mode == 'EDGE':
-            return any(l.uv_select_edge for l in f.loops)
-        if uv_mode == 'FACE':
-            return f.uv_select or all(l.uv_select_vert for l in f.loops)
-        return f.uv_select or any(l.uv_select_vert or l.uv_select_edge for l in f.loops)
-
-    def _measure_packing_coverage(self, context, use_sync, uv_mode):
-        """Mesure le taux d'occupation UV (aire UV des faces sélectionnées dans l'espace 0-1)."""
-        total_area = 0.0
-        min_u, min_v = float("inf"), float("inf")
-        max_u, max_v = float("-inf"), float("-inf")
-
-        for ob in context.objects_in_mode_unique_data:
-            if ob.type != 'MESH':
-                continue
-            bm = bmesh.from_edit_mesh(ob.data)
-            uv = bm.loops.layers.uv.active
-            if not uv:
-                continue
-            for f in bm.faces:
-                if not self._is_face_uv_selected(f, use_sync, uv_mode) or len(f.loops) < 3:
-                    continue
-                area = 0.0
-                for i in range(len(f.loops)):
-                    u1, v1 = f.loops[i][uv].uv
-                    u2, v2 = f.loops[(i + 1) % len(f.loops)][uv].uv
-                    area += (u1 * v2 - u2 * v1)
-                    if u1 < min_u:
-                        min_u = u1
-                    if u1 > max_u:
-                        max_u = u1
-                    if v1 < min_v:
-                        min_v = v1
-                    if v1 > max_v:
-                        max_v = v1
-                total_area += abs(area) * 0.5
-
-        if total_area <= 1e-9 or max_u <= min_u or max_v <= min_v:
-            return 0.0
-
-        bbox_area = max(1.0, (max_u - min_u) * (max_v - min_v))
-        return total_area / bbox_area
-
-    def _jitter_orientations(self, context, rng, use_sync, uv_mode, allow_rotate):
-        """Perturbe l'orientation initiale des îles (0°/90°/180°/270°) avant un essai."""
-        if not allow_rotate:
-            return
-        for ob in context.objects_in_mode_unique_data:
-            if ob.type != 'MESH':
-                continue
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-            uv = bm.loops.layers.uv.active
-            if not uv:
-                continue
-
-            visited = set()
-            for seed in bm.faces:
-                if seed in visited or not self._is_face_uv_selected(seed, use_sync, uv_mode):
-                    continue
-                island = {seed}
-                stack = [seed]
-                while stack:
-                    cf = stack.pop()
-                    for l in cf.loops:
-                        v1, v2 = l.vert, l.link_loop_next.vert
-                        uv1, uv2 = l[uv].uv.to_tuple(5), l.link_loop_next[uv].uv.to_tuple(5)
-                        for rl in l.edge.link_loops:
-                            of = rl.face
-                            if of in island or not self._is_face_uv_selected(of, use_sync, uv_mode):
-                                continue
-                            if {rl.vert: rl[uv].uv.to_tuple(5), rl.link_loop_next.vert: rl.link_loop_next[uv].uv.to_tuple(5)}.get(v1) == uv1:
-                                island.add(of)
-                                stack.append(of)
-                visited.update(island)
-
-                angle = rng.choice((0.0, math.pi * 0.5, math.pi, math.pi * 1.5))
-                if angle == 0.0:
-                    continue
-                cos_a, sin_a = math.cos(angle), math.sin(angle)
-                for f in island:
-                    for l in f.loops:
-                        u, v = l[uv].uv
-                        l[uv].uv = (u * cos_a - v * sin_a, u * sin_a + v * cos_a)
-
-            bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-    def _compute_islands_td_stats(self, context, use_sync, uv_mode):
-        """Calcule la Texel Density relative (sqrt(uv_area / 3d_area)) de chaque île sélectionnée."""
-        islands_info = []
-        for ob in context.objects_in_mode_unique_data:
-            if ob.type != 'MESH':
-                continue
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-            uv = bm.loops.layers.uv.active
-            if not uv:
-                continue
-            bm.faces.ensure_lookup_table()
-
-            seed_faces = {f for f in bm.faces if self._is_face_uv_selected(f, use_sync, uv_mode)}
-            visited = set()
-            for seed in seed_faces:
-                if seed in visited:
-                    continue
-                island = {seed}
-                stack = [seed]
-                while stack:
-                    cf = stack.pop()
-                    for l in cf.loops:
-                        v1, v2 = l.vert, l.link_loop_next.vert
-                        uv1, uv2 = l[uv].uv.to_tuple(5), l.link_loop_next[uv].uv.to_tuple(5)
-                        for rl in l.edge.link_loops:
-                            of = rl.face
-                            if of in island or of not in seed_faces:
-                                continue
-                            if {rl.vert: rl[uv].uv.to_tuple(5), rl.link_loop_next.vert: rl.link_loop_next[uv].uv.to_tuple(5)}.get(v1) == uv1:
-                                island.add(of)
-                                stack.append(of)
-                visited.update(island)
-
-                area_3d = 0.0
-                area_uv = 0.0
-                for f in island:
-                    # Aire 3D réelle (en tenant compte du scale monde)
-                    area_3d += f.calc_area()
-                    # Aire UV
-                    loops = f.loops
-                    a_uv = 0.0
-                    for i in range(len(loops)):
-                        u1, v1 = loops[i][uv].uv
-                        u2, v2 = loops[(i + 1) % len(loops)][uv].uv
-                        a_uv += (u1 * v2 - u2 * v1)
-                    area_uv += abs(a_uv) * 0.5
-
-                td = math.sqrt(area_uv / area_3d) if area_3d > 1e-9 else 0.0
-                islands_info.append({
-                    "ob": ob,
-                    "face_indices": [f.index for f in island],
-                    "area_3d": area_3d,
-                    "td": td,
-                })
-        return islands_info
-
-    def _upscale_below_average_islands(self, context, base_td_map, max_upscale, frozen_keys=None, step_boost=1.25):
-        """Agrandit les îles sous la TD moyenne ou sous l'aire moyenne, en ignorant celles déjà bloquées."""
-        if frozen_keys is None:
-            frozen_keys = set()
-        use_sync = context.scene.tool_settings.use_uv_select_sync
-        uv_mode = context.scene.tool_settings.uv_select_mode
-        current_stats = self._compute_islands_td_stats(context, use_sync, uv_mode)
-        if len(current_stats) < 2:
-            return []
-
-        total_3d = sum(item["area_3d"] for item in current_stats)
-        if total_3d <= 1e-9:
-            return []
-
-        weighted_avg_td = sum(item["td"] * item["area_3d"] for item in current_stats) / total_3d
-        avg_3d_area = total_3d / len(current_stats)
-
-        grown_keys = []
-        by_ob = {}
-        for item in current_stats:
-            if item["td"] <= 1e-7:
-                continue
-            key = (item["ob"].name, tuple(sorted(item["face_indices"])))
-            if key in frozen_keys:
-                continue
-
-            is_below_td = item["td"] < weighted_avg_td * 0.98
-            is_small_island = item["area_3d"] < avg_3d_area * 0.90
-
-            if not (is_below_td or is_small_island):
-                continue
-
-            base_td = base_td_map.get(key, item["td"])
-            cur_ratio = item["td"] / max(base_td, 1e-7)
-            if cur_ratio >= max_upscale - 1e-3:
-                continue
-
-            # Si TD < moyenne, rattraper d'abord la TD moyenne ; sinon agrandir progressivement
-            if is_below_td:
-                factor = min(weighted_avg_td / item["td"], max_upscale / cur_ratio)
-            else:
-                factor = min(step_boost, max_upscale / cur_ratio)
-
-            if factor > 1.01:
-                by_ob.setdefault(item["ob"], []).append((item["face_indices"], factor))
-                grown_keys.append(key)
-
-        for ob, tasks in by_ob.items():
-            me = ob.data
-            bm = bmesh.from_edit_mesh(me)
-            uv = bm.loops.layers.uv.active
-            bm.faces.ensure_lookup_table()
-            for face_indices, factor in tasks:
-                loops = [l for idx in face_indices for l in bm.faces[idx].loops]
-                if not loops:
-                    continue
-                cu = sum(l[uv].uv.x for l in loops) / len(loops)
-                cv = sum(l[uv].uv.y for l in loops) / len(loops)
-                for l in loops:
-                    u, v = l[uv].uv
-                    l[uv].uv = (cu + (u - cu) * factor, cv + (v - cv) * factor)
-            bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-        return grown_keys
-
-    def _run_single_pack_step(self, context):
-        """Exécute une passe complète (pack_islands + ajustement border) et retourne le score de couverture."""
-        scene = context.scene
-        props = scene.pulsar_uv
-        use_sync = scene.tool_settings.use_uv_select_sync
-        uv_mode = scene.tool_settings.uv_select_mode
+    def _build_pack_units(self, context, islands):
+        """Regroupe les îles en unités de packing rigides (chaque cluster ou groupe verrouillé = 1 unité)."""
+        props = context.scene.pulsar_uv
         lock_identical = getattr(props, "lock_stacked", False)
         lock_diff_overlap = getattr(props, "lock_overlapping_groups", False)
-        use_custom_lock = lock_identical or lock_diff_overlap
-        effective_rotate = False if lock_diff_overlap else self.rotate
+        lock_clusters = getattr(props, "pack_lock_uv_clusters", False) or getattr(props, "lock_uv_clusters", False)
 
-        if props.pack_use_pixels:
-            res = int(props.pack_tex_size)
-            island_uv = props.pack_island_padding / res
+        used_keys = set()
+        units = []
 
-            if self.scale and not use_custom_lock:
-                self.pre_scale_uvs_to_unit_area(context)
+        if lock_clusters:
+            clusters_by_key = {}
+            for isl in islands:
+                ob = isl["ob"]
+                bm = bmesh.from_edit_mesh(ob.data)
+                layer = bm.faces.layers.int.get(CLUSTER_LAYER_NAME)
+                if layer is None:
+                    continue
+                bm.faces.ensure_lookup_table()
+                c_ids = {bm.faces[idx][layer] for idx in isl["face_indices"] if bm.faces[idx][layer] > 0}
+                if c_ids:
+                    cid = next(iter(c_ids))
+                    clusters_by_key.setdefault((ob.name, cid), []).append(isl)
 
-            bpy.ops.uv.pack_islands(
-                rotate=effective_rotate,
-                scale=self.scale,
-                margin_method='ADD',
-                margin=island_uv,
-                pin=self.pin,
-                merge_overlap=False,
-                shape_method=self.shape_method
+            for key, grp in clusters_by_key.items():
+                if grp:
+                    units.append({"islands": grp, "is_locked_group": len(grp) > 1})
+                    for it in grp:
+                        used_keys.add((it["ob"].name, tuple(sorted(it["face_indices"]))))
+
+        remaining = [
+            isl for isl in islands
+            if (isl["ob"].name, tuple(sorted(isl["face_indices"]))) not in used_keys
+        ]
+        if lock_identical or lock_diff_overlap:
+            raw_groups = self.group_islands(remaining, identical_only=lock_identical)
+            for grp in raw_groups:
+                units.append({"islands": grp, "is_locked_group": len(grp) > 1})
+        else:
+            for isl in remaining:
+                units.append({"islands": [isl], "is_locked_group": False})
+
+        for unit in units:
+            all_tris = []
+            tot_uv_area = 0.0
+            tot_3d_area = 0.0
+            pinned = False
+            for isl in unit["islands"]:
+                all_tris.extend(isl["triangles"])
+                tot_uv_area += isl["uv_area"]
+                tot_3d_area += isl["area_3d"]
+                if isl["is_pinned"]:
+                    pinned = True
+
+            xs = [p[0] for t in all_tris for p in t]
+            ys = [p[1] for t in all_tris for p in t]
+            min_u, max_u = min(xs), max(xs)
+            min_v, max_v = min(ys), max(ys)
+            unit["triangles"] = all_tris
+            unit["bbox"] = (min_u, min_v, max_u, max_v)
+            unit["center"] = ((min_u + max_u) * 0.5, (min_v + max_v) * 0.5)
+            unit["uv_area"] = tot_uv_area
+            unit["area_3d"] = tot_3d_area
+            unit["td"] = math.sqrt(tot_uv_area / tot_3d_area) if tot_3d_area > 1e-9 else 0.0
+            unit["is_pinned"] = pinned
+            unit["scale_mult"] = 1.0
+
+        return units
+
+    def _transform_tris(self, tris, center, angle_rad, scale_mult):
+        cx, cy = center
+        cos_a = math.cos(angle_rad)
+        sin_a = math.sin(angle_rad)
+        out = []
+        for p0, p1, p2 in tris:
+            t_pts = []
+            for px, py in (p0, p1, p2):
+                dx = (px - cx) * scale_mult
+                dy = (py - cy) * scale_mult
+                t_pts.append((dx * cos_a - dy * sin_a, dx * sin_a + dy * cos_a))
+            out.append((t_pts[0], t_pts[1], t_pts[2]))
+        return out
+
+    def _build_unit_masks_cache(self, units, grid_res, pad_px, px_per_uv, allow_rotate):
+        """Pré-calcule une seule fois les masques rastérisés et dilatés pour toutes les itérations."""
+        allow_diagonal = getattr(bpy.context.scene.pulsar_uv, "pack_allow_diagonal", False)
+        if not allow_rotate:
+            angles = (0.0,)
+        elif allow_diagonal:
+            angles = (
+                0.0,
+                math.pi / 6.0,
+                math.pi / 4.0,
+                math.pi / 3.0,
+                math.pi * 0.5,
+                math.pi * 2.0 / 3.0,
+                math.pi * 0.75,
+                math.pi * 5.0 / 6.0,
+                math.pi,
+                math.pi * 1.5,
             )
         else:
-            bpy.ops.uv.pack_islands(
-                rotate=effective_rotate,
-                scale=self.scale,
-                margin_method=self.margin_method,
-                margin=self.margin,
-                pin=self.pin,
-                merge_overlap=False,
-                shape_method=self.shape_method
-            )
+            angles = (0.0, math.pi * 0.5, math.pi, math.pi * 1.5)
 
-        if props.pack_use_pixels and self.scale:
-            res = int(props.pack_tex_size)
-            border_uv = props.pack_border_padding / res
-            all_u = []
-            all_v = []
-
-            for ob in context.objects_in_mode_unique_data:
-                bm = bmesh.from_edit_mesh(ob.data)
-                uv = bm.loops.layers.uv.verify()
-                for f in bm.faces:
-                    if self._is_face_uv_selected(f, use_sync, uv_mode):
-                        for l in f.loops:
-                            all_u.append(l[uv].uv.x)
-                            all_v.append(l[uv].uv.y)
-
-            if all_u and all_v:
-                cur_min_u, cur_max_u = min(all_u), max(all_u)
-                cur_min_v, cur_max_v = min(all_v), max(all_v)
-                cur_w = cur_max_u - cur_min_u
-                cur_h = cur_max_v - cur_min_v
-                target_span = 1.0 - (2.0 * border_uv)
-
-                if cur_w > 1e-6 and cur_h > 1e-6 and target_span > 1e-6:
-                    fit_scale = min(target_span / cur_w, target_span / cur_h)
-                    new_w = cur_w * fit_scale
-                    new_h = cur_h * fit_scale
-                    offset_u = border_uv + (target_span - new_w) * 0.5
-                    offset_v = border_uv + (target_span - new_h) * 0.5
-
-                    for ob in context.objects_in_mode_unique_data:
-                        bm = bmesh.from_edit_mesh(ob.data)
-                        uv = bm.loops.layers.uv.verify()
-                        for f in bm.faces:
-                            if self._is_face_uv_selected(f, use_sync, uv_mode):
-                                for l in f.loops:
-                                    l[uv].uv.x = offset_u + (l[uv].uv.x - cur_min_u) * fit_scale
-                                    l[uv].uv.y = offset_v + (l[uv].uv.y - cur_min_v) * fit_scale
-                        bmesh.update_edit_mesh(ob.data)
-
-        return self._measure_packing_coverage(context, use_sync, uv_mode)
-
-    def _init_upscale_phase(self, context):
-        use_sync = context.scene.tool_settings.use_uv_select_sync
-        uv_mode = context.scene.tool_settings.uv_select_mode
-        stats = self._compute_islands_td_stats(context, use_sync, uv_mode)
-        stats.sort(key=lambda it: (it["td"] ** 2) * it["area_3d"])
-        self._upscale_candidates = stats[:-1]
-        self._upscale_idx = 0
-        self._upscale_base_td = {
-            (it["ob"].name, tuple(sorted(it["face_indices"]))): it["td"]
-            for it in stats
-        }
-        self._upscale_best_total = sum((it["td"] ** 2) * it["area_3d"] for it in stats)
-        self._upscale_largest_td = max(stats, key=lambda x: x["area_3d"])["td"] if stats else 0.0
-
-    def _step_upscale_candidate(self, context):
-        """Teste l'agrandissement d'une seule île candidate (1 étape = 1 tick modal fluide)."""
-        if self._upscale_idx >= len(self._upscale_candidates):
-            return False
-
-        target_item = self._upscale_candidates[self._upscale_idx]
-        self._upscale_idx += 1
-
-        use_sync = context.scene.tool_settings.use_uv_select_sync
-        uv_mode = context.scene.tool_settings.uv_select_mode
-        max_up = getattr(context.scene.pulsar_uv, "pack_max_upscale", 2.5)
-        ob = target_item["ob"]
-        face_indices = target_item["face_indices"]
-        key = (ob.name, tuple(sorted(face_indices)))
-        base_td = self._upscale_base_td.get(key, target_item["td"])
-
-        saved_shape = self.shape_method
-        if saved_shape == 'CONCAVE':
-            self.shape_method = 'CONVEX'
-
-        try:
-            # Tester 2 paliers rapides : fort (1.85x) puis modéré (1.35x)
-            for boost in (min(max_up, 1.85), min(max_up, 1.35)):
-                if boost <= 1.02:
-                    continue
-                step_backup = _snapshot_uv_state(context)
-                me = ob.data
-                bm = bmesh.from_edit_mesh(me)
-                uv = bm.loops.layers.uv.active
-                bm.faces.ensure_lookup_table()
-
-                loops = [l for idx in face_indices for l in bm.faces[idx].loops]
-                if not loops:
-                    break
-                cu = sum(l[uv].uv.x for l in loops) / len(loops)
-                cv = sum(l[uv].uv.y for l in loops) / len(loops)
-                for l in loops:
-                    u, v = l[uv].uv
-                    l[uv].uv = (cu + (u - cu) * boost, cv + (v - cv) * boost)
-                bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
-
-                cov = self._run_single_pack_step(context)
-                new_stats = self._compute_islands_td_stats(context, use_sync, uv_mode)
-                new_total_uv = sum((it["td"] ** 2) * it["area_3d"] for it in new_stats)
-                new_largest_td = max(new_stats, key=lambda x: x["area_3d"])["td"] if new_stats else 0.0
-                cur_item = next(
-                    (x for x in new_stats if x["ob"] == ob and tuple(sorted(x["face_indices"])) == key),
-                    None,
-                )
-                ratio_vs_base = (cur_item["td"] / max(base_td, 1e-7)) if cur_item else 1.0
-
-                if (
-                    ratio_vs_base <= max_up + 1e-3
-                    and new_largest_td >= self._upscale_largest_td * 0.82
-                    and new_total_uv > self._upscale_best_total * 1.002
-                ):
-                    self._upscale_best_total = new_total_uv
-                    self._best_coverage = max(self._best_coverage, cov)
-                    self._best_snapshot = _snapshot_uv_state(context)
-                    break
-                else:
-                    _restore_uv_state(context, step_backup)
-        finally:
-            self.shape_method = saved_shape
-
-        return True
-
-    def _finalize_packing(self, context):
-        """Restaure la meilleure itération, replace les îles verrouillées et applique le décalage UDIM."""
-        scene = context.scene
-        use_sync = scene.tool_settings.use_uv_select_sync
-
-        if self._best_snapshot is not None:
-            _restore_uv_state(context, self._best_snapshot)
-
-        # Passe finale de précision en mode CONCAVE si Allow Scale a modifié l'échelle
-        props = context.scene.pulsar_uv
-        if getattr(props, "pack_allow_upscale", False) and self.shape_method == 'CONCAVE' and self._best_snapshot is not None:
-            _restore_uv_state(context, self._best_snapshot)
-            final_cov = self._run_single_pack_step(context)
-            if final_cov >= self._best_coverage * 0.98:
-                self._best_coverage = final_cov
-                self._best_snapshot = _snapshot_uv_state(context)
+        cache = []
+        for unit in units:
+            unit_entries = []
+            if self.pin and unit["is_pinned"]:
+                test_angles = (0.0,)
             else:
-                _restore_uv_state(context, self._best_snapshot)
+                base_align = _compute_best_orthogonal_angle(unit["triangles"], unit["center"]) if allow_rotate else 0.0
+                raw_angles = [base_align + a for a in angles]
+                if allow_diagonal and abs(base_align) > 1e-4:
+                    raw_angles.extend(angles)
+                test_angles = []
+                for a in raw_angles:
+                    norm_a = a % (2.0 * math.pi)
+                    if not any(abs(norm_a - (existing % (2.0 * math.pi))) < 1e-3 for existing in test_angles):
+                        test_angles.append(a)
 
-        if self._locked_groups:
-            for group in self._locked_groups:
-                master = group[0]
-                m_bm = bmesh.from_edit_mesh(master["ob"].data)
-                m_uv = m_bm.loops.layers.uv.verify()
-                m_bm.faces.ensure_lookup_table()
+            for ang in test_angles:
+                r_tris = self._transform_tris(unit["triangles"], unit["center"], ang, unit["scale_mult"])
+                xs = [p[0] for t in r_tris for p in t]
+                ys = [p[1] for t in r_tris for p in t]
+                r_min_u, r_max_u = min(xs), max(xs)
+                r_min_v, r_max_v = min(ys), max(ys)
 
-                sample_loops = [l for idx in master["face_indices"] for l in m_bm.faces[idx].loops]
-                post_p0 = sample_loops[0][m_uv].uv.copy()
-                pre_p0 = master["pre_p0"]
-                pre_vec = master["pre_vec"]
+                ru = max(2, int(math.ceil((r_max_u - r_min_u) * px_per_uv)))
+                rv = max(2, int(math.ceil((r_max_v - r_min_v) * px_per_uv)))
+                if ru + 2 * pad_px >= grid_res or rv + 2 * pad_px >= grid_res:
+                    continue
 
-                best_idx = max(range(len(sample_loops)), key=lambda i: (sample_loops[i][m_uv].uv - post_p0).length)
-                post_p1 = sample_loops[best_idx][m_uv].uv.copy()
-                post_vec = post_p1 - post_p0
-
-                if pre_vec.length > 1e-7 and post_vec.length > 1e-7:
-                    scale_ratio = post_vec.length / pre_vec.length
-                    angle_delta = math.atan2(post_vec.y, post_vec.x) - math.atan2(pre_vec.y, pre_vec.x)
+                if self.shape_method == 'AABB':
+                    raw_mask = np.ones((rv, ru), dtype=bool)
                 else:
-                    scale_ratio = 1.0
-                    angle_delta = 0.0
+                    raw_mask = _rasterize_triangles(r_tris, ru, rv, r_min_u, r_min_v, px_per_uv)
 
-                cos_a = math.cos(angle_delta)
-                sin_a = math.sin(angle_delta)
-
-                for slave in group[1:]:
-                    s_bm = bmesh.from_edit_mesh(slave["ob"].data)
-                    s_uv = s_bm.loops.layers.uv.verify()
-                    s_bm.faces.ensure_lookup_table()
-
-                    for idx in slave["face_indices"]:
-                        f = s_bm.faces[idx]
-                        for l in f.loops:
-                            rel = (l[s_uv].uv - pre_p0) * scale_ratio
-                            rx = rel.x * cos_a - rel.y * sin_a
-                            ry = rel.x * sin_a + rel.y * cos_a
-                            l[s_uv].uv = (post_p0.x + rx, post_p0.y + ry)
-
-                        if use_sync:
-                            f.select = True
-                        else:
-                            f.uv_select_set(True)
-                            for l in f.loops:
-                                l.uv_select_edge_set(True)
-                                l.uv_select_vert_set(True)
-
-            for ob in context.objects_in_mode_unique_data:
-                bm = bmesh.from_edit_mesh(ob.data)
-                if use_sync:
-                    bm.select_flush_mode()
+                if pad_px > 0:
+                    expanded = np.pad(raw_mask, pad_px, mode='constant', constant_values=False)
+                    occ_mask = _dilate_mask_fast(expanded, pad_px)
                 else:
-                    bm.uv_select_flush_mode()
-                bmesh.update_edit_mesh(ob.data)
+                    occ_mask = raw_mask
 
-        if self._udim_offset_u != 0 or self._udim_offset_v != 0:
-            bpy.ops.transform.translate(value=(self._udim_offset_u, self._udim_offset_v, 0))
+                unit_entries.append((ang, r_min_u, r_min_v, ru, rv, raw_mask, occ_mask))
 
-        
-        bpy.ops.ed.undo_push(message="Pack UVs")
-        if context.area:
-            context.area.header_text_set(None)
-        if context.workspace:
-            context.workspace.status_text_set(None)
-        self.report({'INFO'}, f"Packed UVs ({self._num_iters} iter, coverage: {self._best_coverage * 100:.1f}%)")
-                
+            cache.append(unit_entries)
+        return cache
 
-    def _prepare_packing_state(self, context):
-        scene = context.scene
-        space_data = context.space_data
-        props = scene.pulsar_uv
-        use_sync = scene.tool_settings.use_uv_select_sync
+    def _pack_units_fft(self, units, masks_cache, grid_res, pad_px, px_per_uv, border_uv, rng, order_indices):
+        """Place toutes les unités sur la grille NumPy à partir du cache pré-calculé."""
+        span_uv = max(1.0 - 2.0 * border_uv, 1e-5)
+        canvas = np.zeros((grid_res, grid_res), dtype=bool)
+        placements = [None] * len(units)
+        cur_max_x = 0
+        cur_max_y = 0
+
+        for idx in order_indices:
+            unit = units[idx]
+            entries = masks_cache[idx]
+            if not entries:
+                return None
+
+            if self.pin and unit["is_pinned"]:
+                ang, r_min_u, r_min_v, ru, rv, raw_mask, occ_mask = entries[0]
+                min_u, min_v = unit["bbox"][0], unit["bbox"][1]
+                gx = max(0, min(grid_res - ru - pad_px, int(round((min_u - border_uv) * px_per_uv))))
+                gy = max(0, min(grid_res - rv - pad_px, int(round((min_v - border_uv) * px_per_uv))))
+                canvas[gy:gy + rv, gx:gx + ru] |= raw_mask
+                cur_max_x = max(cur_max_x, gx + ru + pad_px)
+                cur_max_y = max(cur_max_y, gy + rv + pad_px)
+                placements[idx] = {
+                    "angle": 0.0,
+                    "scale_mult": 1.0,
+                    "rot_min_u": r_min_u,
+                    "rot_min_v": r_min_v,
+                    "gx": gx,
+                    "gy": gy,
+                    "px_per_uv": px_per_uv,
+                }
+                continue
+
+            canvas_fft = np.fft.rfft2(canvas.astype(np.float64))
+            best_choice = None
+            best_score = (float("inf"), float("inf"), float("inf"))
+
+            test_entries = list(entries)
+            if rng is not None and len(test_entries) > 4:
+                rng.shuffle(test_entries)
+
+            for ang, r_min_u, r_min_v, ru, rv, raw_mask, occ_mask in test_entries:
+                eff_ru = ru + 2 * pad_px
+                eff_rv = rv + 2 * pad_px
+                valid = _find_valid_positions_fft(canvas_fft, grid_res, grid_res, occ_mask)
+                vy, vx = np.nonzero(valid)
+                if vy.size == 0:
+                    continue
+
+                new_mx = np.maximum(cur_max_x, vx + eff_ru)
+                new_my = np.maximum(cur_max_y, vy + eff_rv)
+                sides = np.maximum(new_mx, new_my)
+                areas = new_mx * new_my
+                ties = vy + vx
+
+                min_side = int(sides.min())
+                cand_idx = np.nonzero(sides == min_side)[0]
+                best_local = cand_idx[np.lexsort((ties[cand_idx], areas[cand_idx]))[0]]
+
+                fx = int(vx[best_local])
+                fy = int(vy[best_local])
+                score = (int(sides[best_local]), int(areas[best_local]), int(ties[best_local]))
+
+                if score < best_score:
+                    best_score = score
+                    best_choice = (fx, fy, ru, rv, raw_mask, ang, r_min_u, r_min_v)
+
+            if best_choice is None:
+                return None
+
+            fx, fy, ru, rv, raw_mask, ang, r_min_u, r_min_v = best_choice
+            canvas[fy + pad_px:fy + pad_px + rv, fx + pad_px:fx + pad_px + ru] |= raw_mask
+            cur_max_x = max(cur_max_x, fx + ru + 2 * pad_px)
+            cur_max_y = max(cur_max_y, fy + rv + 2 * pad_px)
+            placements[idx] = {
+                "angle": ang,
+                "scale_mult": unit["scale_mult"],
+                "rot_min_u": r_min_u,
+                "rot_min_v": r_min_v,
+                "gx": fx + pad_px,
+                "gy": fy + pad_px,
+                "px_per_uv": px_per_uv,
+            }
+
+        placed_bounds = []
+        for idx, unit in enumerate(units):
+            pl = placements[idx]
+            r_tris = self._transform_tris(unit["triangles"], unit["center"], pl["angle"], pl["scale_mult"])
+            off_u = pl["gx"] / pl["px_per_uv"] - pl["rot_min_u"]
+            off_v = pl["gy"] / pl["px_per_uv"] - pl["rot_min_v"]
+            xs = [p[0] + off_u for t in r_tris for p in t]
+            ys = [p[1] + off_v for t in r_tris for p in t]
+            placed_bounds.append((min(xs), min(ys), max(xs), max(ys)))
+
+        all_min_u = min(b[0] for b in placed_bounds)
+        all_min_v = min(b[1] for b in placed_bounds)
+        all_max_u = max(b[2] for b in placed_bounds)
+        all_max_v = max(b[3] for b in placed_bounds)
+        tot_w = max(all_max_u - all_min_u, 1e-6)
+        tot_h = max(all_max_v - all_min_v, 1e-6)
+
+        fit_s = min(span_uv / tot_w, span_uv / tot_h) if self.scale else 1.0
+        final_off_u = border_uv + (span_uv - tot_w * fit_s) * 0.5 - all_min_u * fit_s
+        final_off_v = border_uv + (span_uv - tot_h * fit_s) * 0.5 - all_min_v * fit_s
+        final_area = sum(u["uv_area"] * ((u["scale_mult"] * fit_s) ** 2) for u in units)
+
+        return {
+            "placements": placements,
+            "fit_scale": fit_s,
+            "final_off_u": final_off_u,
+            "final_off_v": final_off_v,
+            "coverage": final_area,
+        }
+
+    def _solve_and_apply_for_islands(self, context, islands, udim_u, udim_v):
+        """Résout le packing FFT pour un sous-ensemble d'îles et l'applique sur la tile (udim_u, udim_v)."""
+        props = context.scene.pulsar_uv
+        units = self._build_pack_units(context, islands)
+        if not units:
+            return None
 
         lock_identical = getattr(props, "lock_stacked", False)
         lock_diff_overlap = getattr(props, "lock_overlapping_groups", False)
-        use_custom_lock = lock_identical or lock_diff_overlap
-        effective_rotate = False if lock_diff_overlap else self.rotate
+        lock_clusters = getattr(props, "pack_lock_uv_clusters", False) or getattr(props, "lock_uv_clusters", False)
 
-        if self.use_seed and not use_custom_lock:
-            if not use_sync:
-                bpy.ops.uv.pulsar_randomize_islands(
-                    seed=self.seed,
-                    translate_limit=10,
-                    angle_limit=360 if self.rotate else 0
-                )
-            else:
-                self.report({'INFO'}, "Need to disable UV Sync")
-                return False
+        if (lock_identical or lock_diff_overlap) and not lock_clusters:
+            if not any(u["is_locked_group"] for u in units):
+                return "LOCK_ERROR"
 
-        self._locked_groups = []
-        if use_custom_lock:
-            islands = self.get_selected_uv_islands_data(context)
-            raw_groups = self.group_islands(islands, identical_only=lock_identical)
-            self._locked_groups = [g for g in raw_groups if len(g) > 1]
-
-            if not self._locked_groups:
-                if lock_identical:
-                    self.report({'ERROR'}, "No identical stacked UV islands found")
-                else:
-                    self.report({'ERROR'}, "No overlapping UV islands found")
-                return False
-
-            for group in self._locked_groups:
-                for slave in group[1:]:
-                    bm = bmesh.from_edit_mesh(slave["ob"].data)
-                    bm.faces.ensure_lookup_table()
-                    for idx in slave["face_indices"]:
-                        f = bm.faces[idx]
-                        if use_sync:
-                            f.select = False
-                        else:
-                            f.uv_select_set(False)
-                            for l in f.loops:
-                                l.uv_select_edge_set(False)
-                                l.uv_select_vert_set(False)
-
-            for ob in context.objects_in_mode_unique_data:
-                bm = bmesh.from_edit_mesh(ob.data)
-                if use_sync:
-                    bm.select_flush_mode()
-                else:
-                    bm.uv_select_flush_mode()
-                bmesh.update_edit_mesh(ob.data)
-
-            for group in self._locked_groups:
-                master = group[0]
-                bm = bmesh.from_edit_mesh(master["ob"].data)
-                uv = bm.loops.layers.uv.verify()
-                bm.faces.ensure_lookup_table()
-
-                sample_loops = [l for idx in master["face_indices"] for l in bm.faces[idx].loops]
-                p0 = sample_loops[0][uv].uv.copy()
-                p1 = max((l[uv].uv for l in sample_loops), key=lambda p: (p - p0).length).copy()
-                master["pre_p0"] = p0
-                master["pre_vec"] = p1 - p0
-
-        cursor_position = tuple(space_data.cursor_location)
-        self._udim_offset_u = floor(cursor_position[0])
-        self._udim_offset_v = floor(cursor_position[1])
-
-        if props.pack_use_pixels:
-            res = int(props.pack_tex_size)
-            border_uv = props.pack_border_padding / res
-            if border_uv >= 0.45:
-                self.report({'WARNING'}, "Border padding is too large for this texture resolution")
-                return False
-
-        self._num_iters = max(1, self.iterations) if effective_rotate else 1
-        self._current_iter = 0
-        self._cancel_snapshot = _snapshot_uv_state(context)
-
-        # Si Allow Scale est coché : égaliser d'abord les îles dont la TD est sous la référence
-        if getattr(props, "pack_allow_upscale", False):
-            use_sync = context.scene.tool_settings.use_uv_select_sync
-            uv_mode = context.scene.tool_settings.uv_select_mode
+        if getattr(props, "pack_allow_upscale", False) and len(units) >= 2:
             max_up = getattr(props, "pack_max_upscale", 2.5)
-            stats = self._compute_islands_td_stats(context, use_sync, uv_mode)
-            if len(stats) >= 2:
-                largest_island = max(stats, key=lambda x: x["area_3d"])
-                ref_td = largest_island["td"]
-                if ref_td > 1e-7:
-                    by_ob = {}
-                    for item in stats:
-                        if 1e-7 < item["td"] < ref_td * 0.98:
-                            factor = min(ref_td / item["td"], max_up)
-                            if factor > 1.01:
-                                by_ob.setdefault(item["ob"], []).append((item["face_indices"], factor))
-                    for ob, tasks in by_ob.items():
-                        me = ob.data
-                        bm = bmesh.from_edit_mesh(me)
-                        uv = bm.loops.layers.uv.active
-                        bm.faces.ensure_lookup_table()
-                        for face_indices, factor in tasks:
-                            loops = [l for idx in face_indices for l in bm.faces[idx].loops]
-                            if not loops:
-                                continue
-                            cu = sum(l[uv].uv.x for l in loops) / len(loops)
-                            cv = sum(l[uv].uv.y for l in loops) / len(loops)
-                            for l in loops:
-                                u, v = l[uv].uv
-                                l[uv].uv = (cu + (u - cu) * factor, cv + (v - cv) * factor)
-                        bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
+            largest_u = max(units, key=lambda u: u["area_3d"])
+            ref_td = largest_u["td"]
+            if ref_td > 1e-7:
+                for u in units:
+                    if u["is_locked_group"]:
+                        continue
+                    if 1e-7 < u["td"] < ref_td * 0.98:
+                        u["scale_mult"] = min(ref_td / u["td"], max_up)
 
-        # Prendre le snapshot APRÈS l'égalisation Allow Scale pour que toutes les itérations le conservent !
-        self._base_snapshot = _snapshot_uv_state(context)
-        self._best_snapshot = None
-        self._best_coverage = -1.0
-        self._rng = random.Random(self.seed if self.use_seed else 1337)
-        self._effective_rotate = effective_rotate
-        return True
+        res = int(props.pack_tex_size) if props.pack_use_pixels else 1024
+        island_uv = (props.pack_island_padding / res) if props.pack_use_pixels else self.margin
+        border_uv = (props.pack_border_padding / res) if props.pack_use_pixels else 0.0
+
+        if border_uv >= 0.45:
+            return "BORDER_ERROR"
+
+        total_uv_area = sum(u["uv_area"] * (u["scale_mult"] ** 2) for u in units)
+        if total_uv_area <= 1e-12:
+            return None
+
+        base_order = sorted(
+            range(len(units)),
+            key=lambda i: units[i]["uv_area"] * (units[i]["scale_mult"] ** 2),
+            reverse=True,
+        )
+
+        span_uv = max(1.0 - 2.0 * border_uv, 1e-5)
+        est_fit_scale = math.sqrt((span_uv * span_uv * 0.60) / total_uv_area) if self.scale else 1.0
+        est_side = span_uv / max(est_fit_scale, 1e-6)
+
+        grid_res = 224
+        px_per_uv = (grid_res * 0.84) / max(est_side, 1e-6)
+        pad_px = max(1, int(round((island_uv / span_uv) * (grid_res * 0.88)))) if island_uv > 1e-7 else 0
+
+        masks_cache = self._build_unit_masks_cache(units, grid_res, pad_px, px_per_uv, self.rotate)
+
+        num_iters = max(1, self.iterations) if self.rotate else 1
+        rng = random.Random(self.seed if self.use_seed else 1337)
+
+        best_sol = None
+        best_cov = -1.0
+
+        for it in range(num_iters):
+            order = list(base_order)
+            if it > 0 and len(order) > 2:
+                tail = order[1:]
+                rng.shuffle(tail)
+                order = [order[0]] + tail
+
+            sol = self._pack_units_fft(
+                units=units,
+                masks_cache=masks_cache,
+                grid_res=grid_res,
+                pad_px=pad_px,
+                px_per_uv=px_per_uv,
+                border_uv=border_uv,
+                rng=None if it == 0 else rng,
+                order_indices=order,
+            )
+            if sol is not None and sol["coverage"] > best_cov:
+                best_cov = sol["coverage"]
+                best_sol = sol
+
+        if best_sol is None:
+            grid_res = 320
+            px_per_uv = (grid_res * 0.84) / max(est_side, 1e-6)
+            pad_px = (int(math.ceil((island_uv / span_uv) * (grid_res * 0.84))) + 1) if island_uv > 1e-7 else 0
+            masks_cache = self._build_unit_masks_cache(units, grid_res, pad_px, px_per_uv, self.rotate)
+            best_sol = self._pack_units_fft(
+                units=units,
+                masks_cache=masks_cache,
+                grid_res=grid_res,
+                pad_px=pad_px,
+                px_per_uv=px_per_uv,
+                border_uv=border_uv,
+                rng=None,
+                order_indices=base_order,
+            )
+
+        if best_sol is None:
+            return "FIT_ERROR"
+
+        self._apply_solution(context, units, best_sol, udim_u, udim_v)
+        return best_sol["coverage"]
 
     def execute(self, context):
-        if not self._prepare_packing_state(context):
+        scene = context.scene
+        props = scene.pulsar_uv
+        space_data = context.space_data
+
+        # Si lancé depuis l'Object Mode, prépare automatiquement la sélection en Edit Mode
+        if context.mode == 'OBJECT':
+            udim_groups_list = list(getattr(scene, "pulsar_udim_groups", []))
+            use_udim_auto = bool(udim_groups_list) and getattr(props, "pack_by_udims", False)
+
+            if use_udim_auto:
+                group_names = {g.name for g in udim_groups_list}
+                target_objs = [
+                    o for o in scene.objects
+                    if o.type == 'MESH' and o.pulsar_udim_group in group_names and o.data.uv_layers
+                ]
+            else:
+                target_objs = [
+                    o for o in context.selected_objects
+                    if o.type == 'MESH' and o.data.uv_layers
+                ]
+
+            if not target_objs:
+                self.report({'WARNING'}, "No valid mesh objects with UVs found to pack")
+                return {'CANCELLED'}
+
+            for o in list(context.selected_objects):
+                o.select_set(False)
+            for o in target_objs:
+                o.select_set(True)
+            context.view_layer.objects.active = target_objs[0]
+
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.uv.select_all(action='SELECT')
+
+        islands = self.get_selected_uv_islands_data(context)
+        if not islands:
+            self.report({'WARNING'}, "No UV islands selected")
             return {'CANCELLED'}
 
-        use_sync = context.tool_settings.use_uv_select_sync
-        uv_mode = context.tool_settings.uv_select_mode
+        cursor_pos = tuple(space_data.cursor_location) if space_data else (0.0, 0.0)
+        default_u = floor(cursor_pos[0])
+        default_v = floor(cursor_pos[1])
 
-        for it in range(self._num_iters):
-            if it > 0:
-                _restore_uv_state(context, self._base_snapshot)
-                self._jitter_orientations(context, self._rng, use_sync, uv_mode, allow_rotate=self._effective_rotate)
-            cov = self._run_single_pack_step(context)
-            if cov > self._best_coverage:
-                self._best_coverage = cov
-                self._best_snapshot = _snapshot_uv_state(context)
+        udim_groups = list(getattr(scene, "pulsar_udim_groups", []))
 
-        self._finalize_packing(context)
+        if context.window:
+            context.window.cursor_set('WAIT')
+
+        try:
+            # Mode standard si aucun groupe UDIM n'est présent dans la scène
+            if not udim_groups:
+                res = self._solve_and_apply_for_islands(context, islands, default_u, default_v)
+                if res == "LOCK_ERROR":
+                    lock_identical = getattr(props, "lock_stacked", False)
+                    msg = "No identical stacked UV islands found" if lock_identical else "No overlapping UV islands found"
+                    self.report({'ERROR'}, msg)
+                    return {'CANCELLED'}
+                if res == "BORDER_ERROR":
+                    self.report({'WARNING'}, "Border padding is too large for this texture resolution")
+                    return {'CANCELLED'}
+                if res == "FIT_ERROR" or res is None:
+                    self.report({'ERROR'}, "Could not fit UV islands with current padding")
+                    return {'CANCELLED'}
+
+                self.report({'INFO'}, f"Packed UVs (coverage: {res * 100:.1f}%)")
+                return {'FINISHED'}
+
+            # Mode UDIM : regroupe les îles sélectionnées par groupe UDIM et packe chaque tile séparément
+            group_tile_map = {g.name: g.target_tile for g in udim_groups}
+            buckets = {}  # (u_offset, v_offset) -> list of islands
+
+            for isl in islands:
+                grp_name = getattr(isl["ob"], "pulsar_udim_group", "")
+                if grp_name in group_tile_map:
+                    tile_uv = _tile_to_offset(group_tile_map[grp_name])
+                else:
+                    tile_uv = (default_u, default_v)
+                buckets.setdefault(tile_uv, []).append(isl)
+
+            coverages = []
+            for (tile_u, tile_v), bucket_islands in sorted(buckets.items()):
+                res = self._solve_and_apply_for_islands(context, bucket_islands, tile_u, tile_v)
+                if res == "BORDER_ERROR":
+                    self.report({'WARNING'}, "Border padding is too large for this texture resolution")
+                    return {'CANCELLED'}
+                if res == "FIT_ERROR":
+                    self.report({'ERROR'}, f"Could not fit UV islands on tile ({tile_u + 1}, {tile_v + 1})")
+                    return {'CANCELLED'}
+                if isinstance(res, float):
+                    coverages.append(res)
+
+            if not coverages:
+                self.report({'WARNING'}, "No valid UDIM islands packed")
+                return {'CANCELLED'}
+
+            avg_cov = (sum(coverages) / len(coverages)) * 100.0
+            self.report({'INFO'}, f"Packed {len(coverages)} UDIM tile(s) (avg coverage: {avg_cov:.1f}%)")
+        finally:
+            if context.window:
+                context.window.cursor_set('DEFAULT')
+
+        max_tile = max((g.target_tile for g in udim_groups), default=1)
+        update_uv_editor_grid_tiles(context, max_tile)
         return {'FINISHED'}
 
+
+    def _apply_solution(self, context, units, solution, udim_u, udim_v):
+        placements = solution["placements"]
+        fit_s = solution["fit_scale"]
+        final_off_u = solution["final_off_u"]
+        final_off_v = solution["final_off_v"]
+
+        by_ob = {}
+        for idx, unit in enumerate(units):
+            pl = placements[idx]
+            cx, cy = unit["center"]
+            ang = pl["angle"]
+            cos_a = math.cos(ang)
+            sin_a = math.sin(ang)
+            unit_s = pl["scale_mult"]
+            off_u = pl["gx"] / pl["px_per_uv"] - pl["rot_min_u"]
+            off_v = pl["gy"] / pl["px_per_uv"] - pl["rot_min_v"]
+
+            for isl in unit["islands"]:
+                by_ob.setdefault(isl["ob"], []).append((
+                    isl["face_indices"],
+                    cx, cy, cos_a, sin_a, unit_s, off_u, off_v
+                ))
+
+        for ob, tasks in by_ob.items():
+            bm = bmesh.from_edit_mesh(ob.data)
+            uv = bm.loops.layers.uv.verify()
+            bm.faces.ensure_lookup_table()
+            for face_indices, cx, cy, cos_a, sin_a, unit_s, off_u, off_v in tasks:
+                for f_idx in face_indices:
+                    for l in bm.faces[f_idx].loops:
+                        dx = (l[uv].uv.x - cx) * unit_s
+                        dy = (l[uv].uv.y - cy) * unit_s
+                        rx = dx * cos_a - dy * sin_a + off_u
+                        ry = dx * sin_a + dy * cos_a + off_v
+                        l[uv].uv.x = final_off_u + rx * fit_s + udim_u
+                        l[uv].uv.y = final_off_v + ry * fit_s + udim_v
+            bmesh.update_edit_mesh(ob.data)
+
     def invoke(self, context, event):
-        if not self._prepare_packing_state(context):
-            return {'CANCELLED'}
-
-        if self._num_iters <= 1:
-            cov = self._run_single_pack_step(context)
-            self._best_coverage = cov
-            self._best_snapshot = _snapshot_uv_state(context)
-            self._finalize_packing(context)
-            return {'FINISHED'}
-
-        self._phase = "PACK"
-        self._upscale_candidates = []
-        wm = context.window_manager
-        self._timer = wm.event_timer_add(0.005, window=context.window)
-        self._update_progress_ui(context, 0, self._num_iters)
-        wm.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-
-    def modal(self, context, event):
-        if event.type == 'ESC':
-            self._cleanup_modal(context)
-            _restore_uv_state(context, self._cancel_snapshot)
-            self.report({'WARNING'}, "Packing cancelled")
-            return {'CANCELLED'}
-
-        if event.type == 'TIMER':
-            use_sync = context.tool_settings.use_uv_select_sync
-            uv_mode = context.tool_settings.uv_select_mode
-
-            if self._phase == "PACK":
-                if self._current_iter < self._num_iters:
-                    if self._current_iter > 0:
-                        _restore_uv_state(context, self._base_snapshot)
-                        self._jitter_orientations(
-                            context, self._rng, use_sync, uv_mode, allow_rotate=self._effective_rotate
-                        )
-                    cov = self._run_single_pack_step(context)
-                    if cov > self._best_coverage:
-                        self._best_coverage = cov
-                        self._best_snapshot = _snapshot_uv_state(context)
-
-                    self._current_iter += 1
-                    self._update_progress_ui(context, self._current_iter, self._num_iters, label="Packing UVs")
-                    return {'RUNNING_MODAL'}
-
-                props = context.scene.pulsar_uv
-                if getattr(props, "pack_allow_upscale", False) and not self._locked_groups:
-                    if self._best_snapshot is not None:
-                        _restore_uv_state(context, self._best_snapshot)
-                    self._init_upscale_phase(context)
-                    if self._upscale_candidates:
-                        self._phase = "UPSCALE"
-                        self._update_progress_ui(context, 0, len(self._upscale_candidates), label="Optimizing Scale")
-                        return {'RUNNING_MODAL'}
-
-            elif self._phase == "UPSCALE":
-                if self._step_upscale_candidate(context):
-                    self._update_progress_ui(
-                        context, self._upscale_idx, len(self._upscale_candidates), label="Optimizing Scale"
-                    )
-                    return {'RUNNING_MODAL'}
-
-            self._cleanup_modal(context)
-            self._finalize_packing(context)
-            return {'FINISHED'}
-
-        return {'RUNNING_MODAL'}
-
-    def _cleanup_modal(self, context):
-        wm = context.window_manager
-        if getattr(self, "_timer", None) is not None:
-            wm.event_timer_remove(self._timer)
-            self._timer = None
-        if context.area:
-            context.area.header_text_set(None)
-        if context.workspace:
-            context.workspace.status_text_set(None)
-
-    def _update_progress_ui(self, context, current, total, label="Packing UVs"):
-        pct = int(round((current / max(1, total)) * 100))
-        filled = int(round((pct / 100.0) * 16))
-        bar = "█" * filled + "░" * (16 - filled)
-        msg = f"{label}: [{bar}] {pct}%  (Best coverage: {self._best_coverage * 100:.1f}%) — ESC to cancel"
-        if context.area:
-            context.area.header_text_set(msg)
-            context.area.tag_redraw()
-        if context.workspace:
-            context.workspace.status_text_set(msg)
+        return self.execute(context)
